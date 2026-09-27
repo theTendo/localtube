@@ -1,0 +1,22 @@
+[Unit]
+Description=LocalTube app service
+After=network.target
+
+[Service]
+Type=simple
+User=tendo
+Group=tendo
+WorkingDirectory=/opt/localtube
+ExecStart=/opt/localtube/.venv/bin/python3 /opt/localtube/app.py --root /media/tendo/22TB_HDD_1/scraps/youtube serve --host 127.0.0.1 --port 4090
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/home/tendo/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=YT_DLP_BIN=/home/tendo/.local/bin/yt-dlp
+Environment=YT_DLP_JS_RUNTIMES=node:/usr/bin/node,deno
+Environment=YT_DLP_EXTRACTOR_ARGS=youtube:player_client=web
+# Environment=YT_DLP_COOKIES_FROM_BROWSER=firefox
+Environment=YT_DLP_COOKIES_FILE=/opt/localtube/cookies.txt
+
+[Install]
+WantedBy=multi-user.target

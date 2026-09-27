@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <section class="page-head">
+    <div>
+      <h1>Missing media manager</h1>
+      <p>
+        {{ total|num }} metadata-only videos
+        {% if q %} for <b>{{ q }}</b>{% endif %}
+        {% if source %} in {{ source }}{% endif %}
+        {% if collection_name %} · collection <code>{{ collection_name }}</code>{% endif %}
+      </p>
+
+      {% if total > 0 %}
+        <div class="bulk-actions">
+          <button
+            type="button"
+            class="button"
+            data-download-missing-all
+            data-source="{{ source }}"
+            data-collection-name="{{ collection_name }}"
+            data-q="{{ q }}"
+          >
+            Try download all shown items ({{ total|num }})
+          </button>
+          <small>Uses current filters on this page.</small>
+        </div>
+      {% endif %}
+    </div>
+
+    <form class="sort-form" method="get">
+      <input type="search" name="q" value="{{ q }}" placeholder="Search missing videos">
+      <input type="search" name="collection_name" value="{{ collection_name }}" placeholder="Collection name">
+      <label>
+        Source
+        <select name="source" onchange="this.form.submit()">
+          <option value="" {% if not source %}selected{% endif %}>All</option>
+          <option value="playlists" {% if source == "playlists" %}selected{% endif %}>Playlists</option>
+          <option value="channels" {% if source == "channels" %}selected{% endif %}>Channels</option>
+        </select>
+      </label>
+      <label>
+        Sort
+        <select name="sort" onchange="this.form.submit()">
+          <option value="downloaded" {% if sort == "downloaded" %}selected{% endif %}>Recently scanned</option>
+          <option value="uploaded" {% if sort == "uploaded" %}selected{% endif %}>Upload date</option>
+          <option value="title" {% if sort == "title" %}selected{% endif %}>Title</option>
+          <option value="duration" {% if sort == "duration" %}selected{% endif %}>Duration</option>
+          <option value="views" {% if sort == "views" %}selected{% endif %}>Views</option>
+          <option value="size" {% if sort == "size" %}selected{% endif %}>File size</option>
+        </select>
+      </label>
+      <label>
+        Display
+        <select name="view" onchange="this.form.submit()">
+          <option value="list" {% if view_mode == "list" %}selected{% endif %}>Detailed list</option>
+          <option value="grid" {% if view_mode == "grid" %}selected{% endif %}>Thumbnails</option>
+        </select>
+      </label>
+      <label>
+        Items
+        <select name="items" onchange="this.form.submit()">
+          <option value="paged" {% if items_mode == "paged" %}selected{% endif %}>Paged</option>
+          <option value="all" {% if items_mode == "all" %}selected{% endif %}>All</option>
+        </select>
+      </label>
+      <button>Apply</button>
+    </form>
+  </section>
+
+  <nav class="chips">
+    <a class="chip {% if not source %}active{% endif %}" href="{{ url_for('missing_media_page') }}?q={{ q|urlencode }}&collection_name={{ collection_name|urlencode }}&sort={{ sort }}&view={{ view_mode }}&items={{ items_mode }}">All ({{ all_missing|num }})</a>
+    <a class="chip {% if source == 'playlists' %}active{% endif %}" href="{{ url_for('missing_media_page') }}?source=playlists&q={{ q|urlencode }}&collection_name={{ collection_name|urlencode }}&sort={{ sort }}&view={{ view_mode }}&items={{ items_mode }}">Playlists ({{ playlists_missing|num }})</a>
+    <a class="chip {% if source == 'channels' %}active{% endif %}" href="{{ url_for('missing_media_page') }}?source=channels&q={{ q|urlencode }}&collection_name={{ collection_name|urlencode }}&sort={{ sort }}&view={{ view_mode }}&items={{ items_mode }}">Channels ({{ channels_missing|num }})</a>
+  </nav>
+
+  {% if view_mode == "grid" %}
+    {% include "_grid.html" %}
+  {% else %}
+    {% include "_list.html" %}
+  {% endif %}
+  {% include "_pagination.html" %}
+{% endblock %}

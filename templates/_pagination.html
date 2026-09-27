@@ -1,0 +1,21 @@
+{% if items_mode|default("paged") == "all" %}
+  <nav class="pager pager-single">
+    <span>Showing all {{ total|num }} items</span>
+  </nav>
+{% elif pages > 1 %}
+  <nav class="pager">
+    {% if prev_url %}
+      <a id="prev-page" href="{{ prev_url }}" aria-label="Previous page">‹ Previous</a>
+    {% else %}
+      <span></span>
+    {% endif %}
+
+    <span>Page {{ page }} of {{ pages }}</span>
+
+    {% if next_url %}
+      <a id="next-page" href="{{ next_url }}" aria-label="Next page">Next ›</a>
+    {% else %}
+      <span></span>
+    {% endif %}
+  </nav>
+{% endif %}

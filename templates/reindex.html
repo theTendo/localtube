@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+
+{% block content %}
+  {% set progress = 0 %}
+  {% if reindex_job and reindex_job.collections_total %}
+    {% set progress = (reindex_job.collections_done * 100 // reindex_job.collections_total) %}
+  {% elif reindex_job and reindex_job.status == "completed" %}
+    {% set progress = 100 %}
+  {% endif %}
+
+  <section class="page-head">
+    <div>
+      <h1>Reindex</h1>
+      <p>Rebuild the local search database from <code>{{ root }}</code>.</p>
+    </div>
+  </section>
+
+  <section
+    class="details-box reindex-panel"
+    data-reindex-panel
+    data-reindex-job-id="{% if reindex_job %}{{ reindex_job.id }}{% endif %}"
+  >
+    <div class="reindex-toolbar">
+      <button type="button" class="button" data-reindex-start>Run reindexing</button>
+      <span class="eyebrow" data-reindex-state>
+        {% if reindex_job %}
+          {{ reindex_job.status }}
+        {% else %}
+          idle
+        {% endif %}
+      </span>
+    </div>
+
+    <p class="hint">
+      Reindexing resets and rebuilds the DB file, so list/search counts can shift while it runs.
+    </p>
+
+    <div
+      class="reindex-progress-track"
+      role="progressbar"
+      aria-label="Reindex progress"
+      aria-valuemin="0"
+      aria-valuemax="100"
+      aria-valuenow="{{ progress }}"
+    >
+      <div class="reindex-progress-fill" data-reindex-progress-fill style="width: {{ progress }}%"></div>
+    </div>
+
+    <div class="video-meta reindex-summary" data-reindex-summary>
+      {% if reindex_job %}
+        {{ reindex_job.collections_done|default(0)|num }}/{{ reindex_job.collections_total|default(0)|num }} collections •
+        {{ reindex_job.total_items|default(0)|num }} visible items •
+        {{ reindex_job.total_media|default(0)|num }} media files •
+        {{ reindex_job.total_info|default(0)|num }} info JSON
+      {% else %}
+        No reindex job yet.
+      {% endif %}
+    </div>
+
+    <div class="video-meta reindex-current" data-reindex-current>
+      {% if reindex_job and reindex_job.current_source and reindex_job.current_collection %}
+        Current: {{ reindex_job.current_source }}/{{ reindex_job.current_collection }}
+      {% elif reindex_job and reindex_job.last_collection %}
+        {{ reindex_job.last_collection }}
+      {% elif reindex_job and reindex_job.status == "completed" %}
+        Last run completed.
+      {% else %}
+        Ready.
+      {% endif %}
+    </div>
+
+    <pre class="reindex-log" data-reindex-log>{% if reindex_job and reindex_job.logs %}{% for line in reindex_job.logs %}{{ line.message }}
+{% endfor %}{% endif %}</pre>
+  </section>
+{% endblock %}

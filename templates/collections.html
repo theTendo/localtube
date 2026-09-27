@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <section class="page-head">
+    <div>
+      <h1>
+        {% if kind == "playlists" %}
+          Playlists
+        {% elif kind == "channels" %}
+          Channels
+        {% else %}
+          Collections
+        {% endif %}
+      </h1>
+      <p>{{ collections|length|num }} collections</p>
+    </div>
+
+    <form class="sort-form" method="get">
+      {% if kind %}
+        <input type="hidden" name="kind" value="{{ kind }}">
+      {% endif %}
+      <input type="search" name="q" value="{{ q }}" placeholder="Search collections">
+      <select name="sort" onchange="this.form.submit()">
+        <option value="count" {% if sort == "count" %}selected{% endif %}>Most items</option>
+        <option value="latest" {% if sort == "latest" %}selected{% endif %}>Recently updated</option>
+        <option value="title" {% if sort == "title" %}selected{% endif %}>Title</option>
+      </select>
+      <button>Go</button>
+    </form>
+  </section>
+
+  <nav class="chips">
+    <a class="chip {% if not kind %}active{% endif %}" href="{{ url_for('collections_page') }}">All</a>
+    <a class="chip {% if kind == 'playlists' %}active{% endif %}" href="{{ url_for('collections_page') }}?kind=playlists">Playlists</a>
+    <a class="chip {% if kind == 'channels' %}active{% endif %}" href="{{ url_for('collections_page') }}?kind=channels">Channels</a>
+  </nav>
+
+  <div class="collections-grid">
+    {% for c in collections %}
+      <a class="collection-card" href="{{ url_for('collection_view', source_kind=c.source_kind, collection_name=c.name) }}">
+        <div class="collection-thumb">
+          {% if c.source_kind == "playlists" %}
+            <div class="playlist-thumb" style="{{ playlist_thumb_style(c.title or c.name) }}">
+              <span>{{ c.title or c.name }}</span>
+            </div>
+          {% elif c.preview_thumb_rel %}
+            <img src="{{ url_for('media_file', rel_path=c.preview_thumb_rel) }}" loading="lazy" decoding="async" alt="{{ c.title or c.name }}">
+          {% else %}
+            <div class="thumb-placeholder">No thumbnail</div>
+          {% endif %}
+        </div>
+
+        <div class="collection-title">{{ c.title or c.name }}</div>
+        <div class="collection-meta">
+          {{ c.source_kind }} • {{ c.item_count|num }} items • {{ c.media_count|num }} media
+        </div>
+        <div class="collection-path">{{ c.name }}</div>
+      </a>
+    {% else %}
+      <div class="empty-state">
+        <h2>No collections found</h2>
+      </div>
+    {% endfor %}
+  </div>
+{% endblock %}

@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <section class="page-head">
+    <div>
+      <h1>
+        {% if source == "channels" %}
+          Channels
+        {% elif source == "playlists" %}
+          Playlists
+        {% elif q %}
+          Search results
+        {% else %}
+          Home
+        {% endif %}
+      </h1>
+
+      <p>
+        {{ total|num }} matching items
+        {% if q %} for <b>{{ q }}</b>{% endif %}
+        {% if media == "available" %} · with local media{% endif %}
+        {% if media == "missing" %} · metadata only{% endif %}
+      </p>
+
+      {% if missing_total > 0 %}
+        <div class="bulk-actions">
+          <button
+            type="button"
+            class="button"
+            data-download-missing-all
+            data-source="{{ source }}"
+            data-collection-name=""
+            data-q="{{ q }}"
+          >
+            Try download all metadata-only ({{ missing_total|num }})
+          </button>
+          <small>Uses current search and source filters.</small>
+        </div>
+      {% endif %}
+    </div>
+
+    <form class="sort-form" method="get">
+      <input type="hidden" name="q" value="{{ q }}">
+      {% if source %}
+        <input type="hidden" name="source" value="{{ source }}">
+      {% endif %}
+      <label>
+        Media
+        <select name="media" onchange="this.form.submit()">
+          <option value="all" {% if media == "all" %}selected{% endif %}>All items</option>
+          <option value="available" {% if media == "available" %}selected{% endif %}>With local media</option>
+          <option value="missing" {% if media == "missing" %}selected{% endif %}>Metadata only</option>
+        </select>
+      </label>
+      <label>
+        Sort
+        <select name="sort" onchange="this.form.submit()">
+          <option value="downloaded" {% if sort == "downloaded" %}selected{% endif %}>Recently downloaded</option>
+          <option value="uploaded" {% if sort == "uploaded" %}selected{% endif %}>Upload date</option>
+          <option value="title" {% if sort == "title" %}selected{% endif %}>Title</option>
+          <option value="duration" {% if sort == "duration" %}selected{% endif %}>Duration</option>
+          <option value="views" {% if sort == "views" %}selected{% endif %}>Views</option>
+          <option value="size" {% if sort == "size" %}selected{% endif %}>File size</option>
+        </select>
+      </label>
+      <label>
+        Display
+        <select name="view" onchange="this.form.submit()">
+          <option value="grid" {% if view_mode == "grid" %}selected{% endif %}>Thumbnails</option>
+          <option value="list" {% if view_mode == "list" %}selected{% endif %}>Detailed list</option>
+        </select>
+      </label>
+      <label>
+        Items
+        <select name="items" onchange="this.form.submit()">
+          <option value="paged" {% if items_mode == "paged" %}selected{% endif %}>Paged</option>
+          <option value="all" {% if items_mode == "all" %}selected{% endif %}>All</option>
+        </select>
+      </label>
+    </form>
+  </section>
+
+  <nav class="chips">
+    <a class="chip {% if not source %}active{% endif %}" href="/?q={{ q|urlencode }}&sort={{ sort }}&media={{ media }}&view={{ view_mode }}&items={{ items_mode }}">All</a>
+    <a class="chip {% if source == 'playlists' %}active{% endif %}" href="/?source=playlists&q={{ q|urlencode }}&sort={{ sort }}&media={{ media }}&view={{ view_mode }}&items={{ items_mode }}">Playlists</a>
+    <a class="chip {% if source == 'channels' %}active{% endif %}" href="/?source=channels&q={{ q|urlencode }}&sort={{ sort }}&media={{ media }}&view={{ view_mode }}&items={{ items_mode }}">Channels</a>
+    <a class="chip" href="{{ url_for('collections_page') }}">Browse collections</a>
+  </nav>
+
+  {% if stats.videos == 0 %}
+    <div class="empty-state">
+      <h2>No index yet</h2>
+      <p>Run this once from the project folder:</p>
+      <code>python app.py --root /media/tendo/22TB_HDD_1/scraps/youtube reindex</code>
+    </div>
+  {% endif %}
+
+  {% if latest_collections and not q and page == 1 %}
+    <h2 class="section-title">Recently updated collections</h2>
+
+    <div class="collection-strip">
+      {% for c in latest_collections %}
+        <a class="mini-collection" href="{{ url_for('collection_view', source_kind=c.source_kind, collection_name=c.name) }}">
+          {% if c.source_kind == "playlists" %}
+            <div class="playlist-thumb playlist-thumb-small" style="{{ playlist_thumb_style(c.title or c.name) }}">
+              <span>{{ c.title or c.name }}</span>
+            </div>
+          {% elif c.preview_thumb_rel %}
+            <img src="{{ url_for('media_file', rel_path=c.preview_thumb_rel) }}" loading="lazy" decoding="async" alt="{{ c.title or c.name }}">
+          {% else %}
+            <div class="thumb-placeholder small">No thumbnail</div>
+          {% endif %}
+          <span>{{ c.title or c.name }}</span>
+          <small>{{ c.item_count|num }} items</small>
+        </a>
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  {% if view_mode == "list" %}
+    {% include "_list.html" %}
+  {% else %}
+    {% include "_grid.html" %}
+  {% endif %}
+  {% include "_pagination.html" %}
+{% endblock %}

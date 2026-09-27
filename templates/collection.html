@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <section class="collection-hero">
+    <div class="collection-hero-thumb">
+      {% if collection.source_kind == "playlists" %}
+        <div class="playlist-thumb playlist-thumb-hero" style="{{ playlist_thumb_style(collection.title or collection.name) }}">
+          <span>{{ collection.title or collection.name }}</span>
+        </div>
+      {% elif collection.preview_thumb_rel %}
+        <img src="{{ url_for('media_file', rel_path=collection.preview_thumb_rel) }}" alt="{{ collection.title or collection.name }}">
+      {% else %}
+        <div class="thumb-placeholder">No thumbnail</div>
+      {% endif %}
+    </div>
+
+    <div>
+      <div class="eyebrow">{{ collection.source_kind }}</div>
+      <h1>{{ collection.title or collection.name }}</h1>
+      <p>{{ collection.item_count|num }} items • {{ collection.media_count|num }} media files</p>
+      <code>{{ root }}/{{ collection.rel_path }}</code>
+    </div>
+  </section>
+
+  <section class="page-head compact">
+    <form class="sort-form" method="get">
+      <input type="search" name="q" value="{{ q }}" placeholder="Search inside collection">
+      <select name="media" onchange="this.form.submit()">
+        <option value="all" {% if media == "all" %}selected{% endif %}>All items</option>
+        <option value="available" {% if media == "available" %}selected{% endif %}>With local media</option>
+        <option value="missing" {% if media == "missing" %}selected{% endif %}>Metadata only</option>
+      </select>
+      <select name="sort" onchange="this.form.submit()">
+        <option value="downloaded" {% if sort == "downloaded" %}selected{% endif %}>Recently downloaded</option>
+        <option value="uploaded" {% if sort == "uploaded" %}selected{% endif %}>Upload date</option>
+        <option value="title" {% if sort == "title" %}selected{% endif %}>Title</option>
+        <option value="duration" {% if sort == "duration" %}selected{% endif %}>Duration</option>
+        <option value="views" {% if sort == "views" %}selected{% endif %}>Views</option>
+        <option value="size" {% if sort == "size" %}selected{% endif %}>File size</option>
+      </select>
+      <select name="view" onchange="this.form.submit()">
+        <option value="grid" {% if view_mode == "grid" %}selected{% endif %}>Thumbnails</option>
+        <option value="list" {% if view_mode == "list" %}selected{% endif %}>Detailed list</option>
+      </select>
+      <select name="items" onchange="this.form.submit()">
+        <option value="paged" {% if items_mode == "paged" %}selected{% endif %}>Paged</option>
+        <option value="all" {% if items_mode == "all" %}selected{% endif %}>All</option>
+      </select>
+      <button>Apply</button>
+    </form>
+
+    <div>
+      <p>
+        {{ total|num }} matching items
+        {% if media == "available" %} · with local media{% endif %}
+        {% if media == "missing" %} · metadata only{% endif %}
+      </p>
+
+      {% if missing_total > 0 %}
+        <div class="bulk-actions">
+          <button
+            type="button"
+            class="button"
+            data-download-missing-all
+            data-source="{{ collection.source_kind }}"
+            data-collection-name="{{ collection.name }}"
+            data-q="{{ q }}"
+          >
+            Try download all metadata-only ({{ missing_total|num }})
+          </button>
+          <small>Runs only for this collection and current search.</small>
+        </div>
+      {% endif %}
+    </div>
+  </section>
+
+  {% if view_mode == "list" %}
+    {% include "_list.html" %}
+  {% else %}
+    {% include "_grid.html" %}
+  {% endif %}
+  {% include "_pagination.html" %}
+{% endblock %}

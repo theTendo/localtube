@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <div class="watch-layout">
+    <section class="watch-main">
+      {% if video.media_rel %}
+        <video
+          class="player"
+          controls
+          preload="metadata"
+          {% if video.thumb_rel %}poster="{{ url_for('media_file', rel_path=video.thumb_rel) }}"{% endif %}
+        >
+          <source src="{{ url_for('media_file', rel_path=video.media_rel) }}">
+
+          {% for s in subtitles if s.kind == "vtt" %}
+            <track
+              kind="subtitles"
+              src="{{ url_for('media_file', rel_path=s.rel) }}"
+              srclang="{{ s.lang }}"
+              label="{{ s.lang }}"
+            >
+          {% endfor %}
+        </video>
+
+        {% if video.ext == "mkv" %}
+          <div class="hint">
+            MKV playback depends on your browser/codecs. If it does not play, use the download/open link below or remux to MP4/WebM.
+          </div>
+        {% endif %}
+      {% else %}
+        <div class="player missing-player">
+          No local media file found for this metadata item.
+        </div>
+      {% endif %}
+
+      <h1 class="watch-title">{{ video.title or video.basename }}</h1>
+
+      <div class="watch-meta">
+        <span>{{ video.channel or video.uploader or "Unknown channel" }}</span>
+        {% if video.youtube_id %}
+          <span>ID: <code>{{ video.youtube_id }}</code></span>
+        {% endif %}
+        {% if video.view_count is not none %}
+          <span>{{ video.view_count|views }}</span>
+        {% endif %}
+        {% set d = video.timestamp|datefmt or video.upload_date|datefmt %}
+        {% if d %}
+          <span>{{ d }}</span>
+        {% endif %}
+        {% if video.duration %}
+          <span>{{ video.duration|duration }}</span>
+        {% endif %}
+        {% if video.filesize %}
+          <span>{{ video.filesize|size }}</span>
+        {% endif %}
+      </div>
+
+      <div class="button-row">
+        {% if video.media_rel %}
+          <a class="button" href="{{ url_for('media_file', rel_path=video.media_rel) }}?download=1">Download/open media</a>
+          <button class="button" data-copy="{{ root }}/{{ video.media_rel }}">Copy media path</button>
+        {% else %}
+          <button
+            type="button"
+            class="button"
+            data-download-missing-one
+            data-video-id="{{ video.id }}"
+          >
+            Try download media
+          </button>
+        {% endif %}
+
+        {% if video.info_rel %}
+          <a class="button" href="{{ url_for('media_file', rel_path=video.info_rel) }}" target="_blank" rel="noreferrer">info.json</a>
+        {% endif %}
+
+        {% if video.webpage_url %}
+          <a class="button" href="{{ video.webpage_url }}" target="_blank" rel="noreferrer">Original YouTube URL</a>
+        {% endif %}
+
+        <a class="button" href="{{ url_for('collection_view', source_kind=video.source_kind, collection_name=video.collection_name) }}">
+          Collection
+        </a>
+      </div>
+
+      <details class="details-box" open>
+        <summary>Description</summary>
+        <div class="description">{{ video.description or "No description." }}</div>
+      </details>
+
+      <details class="details-box">
+        <summary>Local files</summary>
+
+        <dl class="file-list">
+          <dt>Media</dt>
+          <dd>
+            {% if video.media_rel %}
+              <code>{{ root }}/{{ video.media_rel }}</code>
+            {% else %}
+              Missing
+            {% endif %}
+          </dd>
+
+          <dt>Thumbnail</dt>
+          <dd>
+            {% if video.thumb_rel %}
+              <code>{{ root }}/{{ video.thumb_rel }}</code>
+            {% else %}
+              Missing
+            {% endif %}
+          </dd>
+
+          <dt>Info JSON</dt>
+          <dd><code>{{ root }}/{{ video.info_rel }}</code></dd>
+
+          {% if subtitles %}
+            <dt>Subtitles</dt>
+            <dd>
+              {% for s in subtitles %}
+                <div>
+                  <a href="{{ url_for('media_file', rel_path=s.rel) }}" target="_blank">{{ s.name }}</a>
+                </div>
+              {% endfor %}
+            </dd>
+          {% endif %}
+        </dl>
+      </details>
+    </section>
+
+    <aside class="related">
+      <h2>More from this collection</h2>
+
+      {% for v in related %}
+        <a class="related-row" href="{{ url_for('watch', video_id=v.id) }}">
+          <div class="related-thumb">
+            {% if v.thumb_rel %}
+              <img src="{{ url_for('media_file', rel_path=v.thumb_rel) }}" loading="lazy" decoding="async" alt="{{ v.title or v.basename }}">
+            {% else %}
+              <div class="thumb-placeholder small">No thumbnail</div>
+            {% endif %}
+            {% if v.duration %}
+              <span class="duration-badge small">{{ v.duration|duration }}</span>
+            {% endif %}
+          </div>
+
+          <div>
+            <div class="related-title">{{ v.title or v.basename }}</div>
+            <div class="video-meta">{{ v.channel or v.uploader or "Unknown" }}</div>
+            <div class="video-meta">{{ v.timestamp|datefmt or v.upload_date|datefmt }}</div>
+          </div>
+        </a>
+      {% endfor %}
+    </aside>
+  </div>
+{% endblock %}

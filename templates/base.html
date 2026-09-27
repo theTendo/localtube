@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ title or "LocalTube" }}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="{{ url_for('static', path='/app.css') }}">
+  <script defer src="{{ url_for('static', path='/app.js') }}"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+
+  <header class="topbar">
+    <a class="brand" href="{{ url_for('home') }}">
+      <span class="play-logo">▶</span>
+      <span>LocalTube</span>
+    </a>
+
+    <form class="top-search" action="{{ url_for('home') }}" method="get" role="search">
+      <input
+        id="global-search"
+        type="search"
+        name="q"
+        value="{{ q|default('') }}"
+        placeholder="Search scraped videos (/)"
+        aria-label="Search videos"
+        autocomplete="off"
+      >
+      {% if source|default('') %}
+        <input type="hidden" name="source" value="{{ source }}">
+      {% endif %}
+      {% if media|default('all') != 'all' %}
+        <input type="hidden" name="media" value="{{ media }}">
+      {% endif %}
+      {% if sort|default('downloaded') != 'downloaded' %}
+        <input type="hidden" name="sort" value="{{ sort }}">
+      {% endif %}
+      {% if view_mode|default('grid') != 'grid' %}
+        <input type="hidden" name="view" value="{{ view_mode }}">
+      {% endif %}
+      {% if items_mode|default('paged') != 'paged' %}
+        <input type="hidden" name="items" value="{{ items_mode }}">
+      {% endif %}
+      <button type="submit">Search</button>
+    </form>
+
+    <div class="top-stats" title="{{ root }}">
+      {{ stats.videos|num }} videos · {{ stats.media|num }} downloadable
+    </div>
+  </header>
+
+  <aside class="sidebar">
+    <a
+      href="{{ url_for('home') }}"
+      class="{% if active_nav|default('') == 'home' %}active{% endif %}"
+      {% if active_nav|default('') == 'home' %}aria-current="page"{% endif %}
+    >Home</a>
+    <a
+      href="{{ url_for('collections_page') }}"
+      class="{% if active_nav|default('') == 'collections' %}active{% endif %}"
+      {% if active_nav|default('') == 'collections' %}aria-current="page"{% endif %}
+    >Collections</a>
+    <a
+      href="{{ url_for('collections_page') }}?kind=playlists"
+      class="{% if active_nav|default('') == 'playlists' %}active{% endif %}"
+      {% if active_nav|default('') == 'playlists' %}aria-current="page"{% endif %}
+    >Playlists</a>
+    <a
+      href="{{ url_for('collections_page') }}?kind=channels"
+      class="{% if active_nav|default('') == 'channels' %}active{% endif %}"
+      {% if active_nav|default('') == 'channels' %}aria-current="page"{% endif %}
+    >Channels</a>
+    <a
+      href="{{ url_for('missing_media_page') }}"
+      class="{% if active_nav|default('') == 'missing' %}active{% endif %}"
+      {% if active_nav|default('') == 'missing' %}aria-current="page"{% endif %}
+    >Missing media</a>
+    <a
+      href="{{ url_for('reindex_page') }}"
+      class="{% if active_nav|default('') == 'reindex' %}active{% endif %}"
+      {% if active_nav|default('') == 'reindex' %}aria-current="page"{% endif %}
+    >Reindex</a>
+
+    <div class="side-sep"></div>
+
+    <div class="side-stat">
+      <b>{{ stats.media|num }}</b>
+      <span>media files</span>
+    </div>
+    <div class="side-stat">
+      <b>{{ stats.playlists|num }}</b>
+      <span>playlists</span>
+    </div>
+    <div class="side-stat">
+      <b>{{ stats.channels|num }}</b>
+      <span>channels</span>
+    </div>
+
+  </aside>
+
+  <main id="main-content" class="content">
+    {% block content %}{% endblock %}
+  </main>
+
+  <div id="app-toast" class="toast" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

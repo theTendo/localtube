@@ -1,0 +1,77 @@
+<div class="video-list">
+  {% for v in videos %}
+    <article class="video-row">
+      <a class="video-row-thumb" href="{{ url_for('watch', video_id=v.id) }}">
+        {% if v.thumb_rel %}
+          <img src="{{ url_for('media_file', rel_path=v.thumb_rel) }}" loading="lazy" decoding="async" alt="{{ v.title or v.basename }}">
+        {% else %}
+          <div class="thumb-placeholder">No thumbnail</div>
+        {% endif %}
+
+        {% if v.duration %}
+          <span class="duration-badge">{{ v.duration|duration }}</span>
+        {% endif %}
+
+        {% if not v.media_rel %}
+          <span class="missing-badge">info only</span>
+        {% endif %}
+      </a>
+
+      <div class="video-row-main">
+        <a class="video-row-title" href="{{ url_for('watch', video_id=v.id) }}">
+          {{ v.title or v.basename }}
+        </a>
+
+        <div class="video-row-meta">
+          <span>{{ v.channel or v.uploader or "Unknown channel" }}</span>
+          {% set d = v.timestamp|datefmt or v.upload_date|datefmt %}
+          {% if d %}
+            <span>{{ d }}</span>
+          {% endif %}
+          {% if v.view_count is not none %}
+            <span>{{ v.view_count|views }}</span>
+          {% endif %}
+          {% if v.duration %}
+            <span>{{ v.duration|duration }}</span>
+          {% endif %}
+          {% if v.filesize %}
+            <span>{{ v.filesize|size }}</span>
+          {% endif %}
+        </div>
+
+        {% if v.description %}
+          <p class="video-row-desc">{{ v.description|replace('\n', ' ') }}</p>
+        {% endif %}
+
+        <div class="video-row-links">
+          <a href="{{ url_for('collection_view', source_kind=v.source_kind, collection_name=v.collection_name) }}">
+            {{ v.source_kind }}/{{ v.collection_name }}
+          </a>
+          {% if v.webpage_url %}
+            <a href="{{ v.webpage_url }}" target="_blank" rel="noreferrer">YouTube</a>
+          {% endif %}
+          {% if not v.media_rel %}
+            <button
+              type="button"
+              class="button button-small"
+              data-download-missing-one
+              data-video-id="{{ v.id }}"
+            >
+              Try download
+            </button>
+          {% endif %}
+        </div>
+      </div>
+    </article>
+  {% else %}
+    <div class="empty-state">
+      <h2>{{ empty_title|default("No videos found") }}</h2>
+      {% if empty_message %}
+        <p>{{ empty_message }}</p>
+      {% else %}
+        <p>If this is your first run, build the index with:</p>
+        <code>python app.py reindex</code>
+      {% endif %}
+    </div>
+  {% endfor %}
+</div>
