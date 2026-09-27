@@ -1,10 +1,10 @@
 # LocalTube
 
-LocalTube es una interfaz web local para explorar una colección de vídeos descargados con `yt-dlp`. Lee los archivos `*.info.json`, crea un índice SQLite y permite buscar, filtrar, reproducir y abrir los medios guardados. También muestra los vídeos que solo tienen metadatos y permite intentar descargarlos de nuevo.
+LocalTube is a local web interface for browsing videos downloaded with `yt-dlp`. It reads `*.info.json` files, builds a SQLite index, and lets you search, filter, play, and open locally stored media. It also shows videos that have metadata but no media file and lets you retry those downloads.
 
-## Inicio rápido
+## Quick start
 
-Necesitas Python 3.10 o posterior y una carpeta con la estructura descrita abajo. `yt-dlp` solo es necesario si quieres descargar medios faltantes desde la interfaz.
+You need Python 3.10 or later and a media directory with the layout shown below. `yt-dlp` is only required if you want to download missing media from the interface.
 
 ```bash
 git clone git@github.com:theTendo/localtube.git
@@ -13,46 +13,46 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-python app.py --root /ruta/a/tu/coleccion reindex
-python app.py --root /ruta/a/tu/coleccion serve
+python app.py --root /path/to/your/collection reindex
+python app.py --root /path/to/your/collection serve
 ```
 
-Abre <http://127.0.0.1:8090>. La primera orden crea el índice; después puedes actualizarlo desde **Reindex** en la web o ejecutando de nuevo `reindex`.
+Open <http://127.0.0.1:8090>. The first command creates the index. Later, you can refresh it from **Reindex** in the web interface or by running `reindex` again.
 
-## Carpeta de medios
+## Media directory
 
-La ruta indicada con `--root` debe contener `channels/`, `playlists/` o ambas. Cada subcarpeta es una colección. LocalTube busca archivos `*.info.json` de forma recursiva dentro de ellas y asocia los medios y miniaturas que comparten el mismo nombre base.
+The path passed to `--root` must contain `channels/`, `playlists/`, or both. Each subdirectory is a collection. LocalTube searches them recursively for `*.info.json` files and matches media files and thumbnails that share the same base name.
 
 ```text
-coleccion/
+collection/
 ├── channels/
-│   └── NombreDelCanal/
-│       ├── Un_video__dQw4w9WgXcQ.info.json
-│       ├── Un_video__dQw4w9WgXcQ.mkv
-│       └── Un_video__dQw4w9WgXcQ.jpg
+│   └── ChannelName/
+│       ├── A_video__dQw4w9WgXcQ.info.json
+│       ├── A_video__dQw4w9WgXcQ.mkv
+│       └── A_video__dQw4w9WgXcQ.jpg
 └── playlists/
-    └── NombreDeLaLista/
-        └── Otro_video__abcdefghijk.info.json
+    └── PlaylistName/
+        └── Another_video__abcdefghijk.info.json
 ```
 
-Los medios ausentes aparecen en **Missing media**. Desde esa página puedes reintentar una descarga o todas las que coincidan con los filtros. Para ello, LocalTube ejecuta `yt-dlp` en la carpeta de cada colección; puede requerir `ffmpeg`, un entorno JavaScript o cookies según el vídeo.
+Videos without local media appear under **Missing media**. From there, you can retry one download or all downloads that match the current filters. LocalTube runs `yt-dlp` in each collection's directory; depending on the video, this may require `ffmpeg`, a JavaScript runtime, or cookies.
 
-## Opciones habituales
+## Common options
 
-| Opción | Uso |
+| Option | Purpose |
 | --- | --- |
-| `--root RUTA` | Carpeta que contiene `channels/` y `playlists/`. |
-| `--db RUTA` | Ubicación del índice SQLite; por defecto, `ytweb.sqlite3` junto a `app.py`. |
-| `--host HOST` y `--port PUERTO` | Dirección y puerto del servidor; por defecto, `127.0.0.1:8090`. |
-| `--page-size N` | Resultados por página; por defecto, 60. |
-| `--include-conflicts` | Incluye archivos marcados como conflictos. |
+| `--root PATH` | Directory containing `channels/` and `playlists/`. |
+| `--db PATH` | SQLite index path; defaults to `ytweb.sqlite3` next to `app.py`. |
+| `--host HOST` and `--port PORT` | Server address and port; defaults to `127.0.0.1:8090`. |
+| `--page-size N` | Results per page; defaults to 60. |
+| `--include-conflicts` | Include files marked as conflicts. |
 
-También puedes usar `YT_ROOT`, `YTWEB_DB` y `YTWEB_PAGE_SIZE` para configurar las rutas y la paginación. Para las descargas, las variables principales son `YT_DLP_BIN`, `YT_DLP_JS_RUNTIMES`, `YT_DLP_COOKIES_FROM_BROWSER`, `YT_DLP_COOKIES_FILE` y `YT_DLP_EXTRACTOR_ARGS`. No guardes cookies ni la base de datos en Git.
+You can also set `YT_ROOT`, `YTWEB_DB`, and `YTWEB_PAGE_SIZE` for the paths and pagination. The main download settings are `YT_DLP_BIN`, `YT_DLP_JS_RUNTIMES`, `YT_DLP_COOKIES_FROM_BROWSER`, `YT_DLP_COOKIES_FILE`, and `YT_DLP_EXTRACTOR_ARGS`. Do not commit cookies or the database to Git.
 
-## Archivos del proyecto
+## Project files
 
-- `app.py`: indexación, base de datos, servidor web y trabajos de descarga.
-- `templates/` y `static/`: páginas, estilos y JavaScript de la interfaz.
-- `localtube.service`: ejemplo de servicio systemd con rutas específicas de la instalación original; ajústalas antes de usarlo.
+- `app.py`: indexing, database, web server, and download jobs.
+- `templates/` and `static/`: interface pages, styles, and JavaScript.
+- `localtube.service`: an example systemd service with paths from the original installation; adjust them before use.
 
-La reindexación reconstruye las tablas del índice SQLite a partir de los archivos de la colección; no borra los medios. La interfaz no tiene autenticación, así que conviene mantenerla en `127.0.0.1` o proteger el acceso si se publica en red.
+Reindexing rebuilds the SQLite index tables from the files in your collection; it does not delete media. The interface has no authentication, so keep it bound to `127.0.0.1` or protect access if you expose it on a network.
