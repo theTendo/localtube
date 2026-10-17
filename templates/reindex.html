@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 
 {% block content %}
+  {% set report_issues = reindex_job.issues|default([]) if reindex_job else index_issues %}
+  {% set report_count = reindex_job.issue_count|default(0) if reindex_job else index_issue_count %}
   {% set progress = 0 %}
   {% if reindex_job and reindex_job.collections_total %}
     {% set progress = (reindex_job.collections_done * 100 // reindex_job.collections_total) %}
@@ -24,7 +26,7 @@
       <button type="button" class="button" data-reindex-start>Run reindexing</button>
       <span class="eyebrow" data-reindex-state>
         {% if reindex_job %}
-          {{ reindex_job.status }}
+          {{ 'completed with issues' if reindex_job.status == 'completed' and report_count else reindex_job.status }}
         {% else %}
           idle
         {% endif %}
@@ -32,8 +34,14 @@
     </div>
 
     <p class="hint">
-      Reindexing resets and rebuilds the DB file, so list/search counts can shift while it runs.
+      Your current catalog stays available while the new index is prepared. It is replaced only
+      after the scan succeeds. If reindexing fails, the previous catalog is kept.
     </p>
+
+    <div class="task-feedback" data-reindex-error role="alert" {% if not reindex_job or reindex_job.status != 'failed' %}hidden{% endif %}>
+      <p data-reindex-error-message>{{ reindex_job.error|default('') if reindex_job else '' }}</p>
+      <p>Resolve the error, then use Run reindexing to retry. If the connection was interrupted, the same button reconnects to the active job.</p>
+    </div>
 
     <div
       class="reindex-progress-track"
@@ -71,5 +79,19 @@
 
     <pre class="reindex-log" data-reindex-log>{% if reindex_job and reindex_job.logs %}{% for line in reindex_job.logs %}{{ line.message }}
 {% endfor %}{% endif %}</pre>
+
+    <details class="index-issues" data-reindex-issues {% if report_count %}open{% else %}hidden{% endif %}>
+      <summary><span data-reindex-issue-count>{{ report_count }}</span> indexing issues</summary>
+      <p class="hint">Fix the listed files, then run reindexing again. Previously indexed entries are kept when their metadata is invalid. Up to 400 issues are shown.</p>
+      <ul class="task-issue-list" data-reindex-issue-list>
+        {% for issue in report_issues %}
+          <li>
+            <code>{{ issue.path }}</code>
+            <p>{{ issue.message }}</p>
+            <p>{{ issue.action }}{% if issue.retained %} Previous catalog entry kept.{% endif %}</p>
+          </li>
+        {% endfor %}
+      </ul>
+    </details>
   </section>
 {% endblock %}

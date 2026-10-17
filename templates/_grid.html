@@ -36,12 +36,6 @@
           {% endif %}
         </div>
 
-        <div class="video-meta collection-line">
-          <a href="{{ url_for('collection_view', source_kind=v.source_kind, collection_name=v.collection_name) }}">
-            {{ v.source_kind }}/{{ v.collection_name }}
-          </a>
-        </div>
-
         {% if not v.media_rel %}
           <div class="video-actions">
             <button

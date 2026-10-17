@@ -8,20 +8,26 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import uvicorn
+
+from video_filters import FILTER_RANGES, LANGUAGE_NAMES, VideoFilters, language_label, normalize_language
+from video_groups import catalog_cte, grouped_catalog_cte, video_group_key
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -48,6 +54,8 @@ DOWNLOAD_JOB_HISTORY = int(os.environ.get("YTWEB_DOWNLOAD_JOB_HISTORY", "120"))
 DOWNLOAD_RESULT_HISTORY = int(os.environ.get("YTWEB_DOWNLOAD_RESULT_HISTORY", "50"))
 REINDEX_JOB_HISTORY = int(os.environ.get("YTWEB_REINDEX_JOB_HISTORY", "12"))
 REINDEX_LOG_HISTORY = int(os.environ.get("YTWEB_REINDEX_LOG_HISTORY", "400"))
+REINDEX_ISSUE_HISTORY = 400
+DOWNLOAD_OUTPUT_PREFIX = "LOCALTUBE_MEDIA:"
 
 VIDEO_EXTS = [
     "mkv", "mp4", "webm", "mov", "avi", "m4v", "flv", "ts", "m2ts", "mpg", "mpeg"
@@ -86,6 +94,8 @@ VIDEO_COLS = [
     "is_conflict",
     "tags",
     "categories",
+    "language",
+    "has_subtitles",
 ]
 
 
@@ -111,21 +121,24 @@ DEFAULT_EXEC_PATH_PARTS = [
 ]
 
 
-def connect_db() -> sqlite3.Connection:
-    con = sqlite3.connect(str(DB_PATH))
+def connect_db(db_path: Optional[Path] = None) -> sqlite3.Connection:
+    con = sqlite3.connect(str(db_path if db_path is not None else DB_PATH))
     con.row_factory = sqlite3.Row
     return con
 
 
-def init_db(reset: bool = False) -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = connect_db()
+def init_db(reset: bool = False, db_path: Optional[Path] = None) -> None:
+    path = db_path if db_path is not None else DB_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = connect_db(path)
     try:
         if reset:
             con.executescript(
                 """
                 DROP TABLE IF EXISTS videos;
                 DROP TABLE IF EXISTS collections;
+                DROP TABLE IF EXISTS video_identities;
+                DROP TABLE IF EXISTS index_issues;
                 """
             )
 
@@ -163,7 +176,9 @@ def init_db(reset: bool = False) -> None:
                 is_collection_meta INTEGER DEFAULT 0,
                 is_conflict INTEGER DEFAULT 0,
                 tags TEXT,
-                categories TEXT
+                categories TEXT,
+                language TEXT,
+                has_subtitles INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS collections (
@@ -191,8 +206,48 @@ def init_db(reset: bool = False) -> None:
             CREATE INDEX IF NOT EXISTS idx_videos_title
                 ON videos(title COLLATE NOCASE);
 
+            CREATE INDEX IF NOT EXISTS idx_videos_youtube_id
+                ON videos(youtube_id) WHERE is_collection_meta = 0;
+
             CREATE INDEX IF NOT EXISTS idx_collections_kind_name
                 ON collections(source_kind, name);
+
+            CREATE TABLE IF NOT EXISTS video_identities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                info_rel TEXT NOT NULL,
+                collection_rel TEXT NOT NULL,
+                youtube_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_identity_path
+                ON video_identities(info_rel, youtube_id);
+            CREATE INDEX IF NOT EXISTS idx_identity_video
+                ON video_identities(collection_rel, youtube_id);
+
+            CREATE TABLE IF NOT EXISTS index_issues (
+                path TEXT PRIMARY KEY,
+                message TEXT NOT NULL,
+                action TEXT NOT NULL,
+                retained INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+        # Older catalogs stay usable; reindexing fills the new metadata fields.
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(videos)")}
+        for name, column_type in (("language", "TEXT"), ("has_subtitles", "INTEGER")):
+            if name not in columns:
+                con.execute(f"ALTER TABLE videos ADD COLUMN {name} {column_type}")
+        # Seed existing links before the first reindex with stable identities.
+        con.execute(
+            """
+            INSERT OR IGNORE INTO video_identities (id, info_rel, collection_rel, youtube_id)
+            SELECT id, info_rel, collection_rel, youtube_id FROM videos
+            """
+        )
+        con.execute(
+            """
+            UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE(
+                (SELECT seq FROM sqlite_sequence WHERE name = 'videos'), 0))
+            WHERE name = 'video_identities'
             """
         )
         con.commit()
@@ -269,27 +324,37 @@ def info_stem(info_file: Path) -> str:
 
 
 def iter_info_files(collection_dir: Path) -> Iterable[Path]:
-    for p in collection_dir.rglob("*.info.json"):
-        if not INCLUDE_CONFLICTS and is_conflict_name(p.name):
-            continue
-        yield p
+    def on_error(error: OSError) -> None:
+        raise error
 
-    if INCLUDE_CONFLICTS:
-        for p in collection_dir.rglob("*.info.json.CONFLICT*"):
-            yield p
+    for parent, _, names in os.walk(collection_dir, onerror=on_error):
+        for name in names:
+            if name.endswith(".info.json"):
+                if INCLUDE_CONFLICTS or not is_conflict_name(name):
+                    yield Path(parent) / name
+            elif INCLUDE_CONFLICTS and ".info.json.CONFLICT" in name:
+                yield Path(parent) / name
 
 
-def dir_names(dir_path: Path, cache: Dict[str, List[str]]) -> List[str]:
+def dir_names(
+    dir_path: Path,
+    cache: Dict[str, List[str]],
+    strict: bool = False,
+) -> List[str]:
     key = str(dir_path)
     if key not in cache:
         try:
             cache[key] = list(os.listdir(dir_path))
         except OSError:
+            if strict:
+                raise
             cache[key] = []
     return cache[key]
 
 
-def find_media_file(parent: Path, stem: str, names: List[str]) -> Optional[Path]:
+def find_media_file(
+    parent: Path, stem: str, names: List[str], video_id: Optional[str] = None,
+) -> Optional[Path]:
     lower_to_name = {n.lower(): n for n in names}
 
     for ext in MEDIA_EXTS:
@@ -304,6 +369,18 @@ def find_media_file(parent: Path, stem: str, names: List[str]) -> Optional[Path]
             for n in names:
                 if n.lower().startswith(prefix):
                     return parent / n
+
+    if video_id:
+        for ext in MEDIA_EXTS:
+            for name in sorted(names):
+                if (
+                    name.lower().endswith("." + ext)
+                    and not re.search(r"\.f\d+$", Path(name).stem)
+                    and youtube_id_from_stem(Path(name).stem) == video_id
+                ):
+                    candidate = parent / name
+                    if candidate.is_file() and candidate.stat().st_size > 0:
+                        return candidate
 
     return None
 
@@ -470,6 +547,41 @@ def guess_collection_title(
     return None
 
 
+def media_filter_metadata(
+    data: Dict[str, Any], info_file: Path, media_file: Optional[Path],
+    cache: Dict[str, List[str]],
+) -> Dict[str, Any]:
+    language = normalize_language(data.get("language"))
+    if not language:
+        requested = data.get("requested_formats")
+        if isinstance(requested, list):
+            for track in requested:
+                if isinstance(track, dict) and track.get("acodec") and track.get("acodec") != "none":
+                    language = normalize_language(track.get("language"))
+                    if language:
+                        break
+
+    stems_by_directory: Dict[Path, set[str]] = {info_file.parent: {info_stem(info_file)}}
+    if media_file:
+        stems_by_directory.setdefault(media_file.parent, set()).add(media_file.stem)
+    has_subtitles = False
+    for parent, stems in stems_by_directory.items():
+        for name in dir_names(parent, cache, strict=True):
+            if not INCLUDE_CONFLICTS and is_conflict_name(name):
+                continue
+            if Path(name).suffix.lower() not in {".srt", ".vtt", ".ass", ".ssa"}:
+                continue
+            if not any(name.startswith(stem + ".") for stem in stems):
+                continue
+            path = (parent / name).resolve()
+            if path.is_relative_to(ROOT) and path.is_file():
+                has_subtitles = True
+                break
+        if has_subtitles:
+            break
+    return {"language": language, "has_subtitles": int(has_subtitles)}
+
+
 def build_video_row(
     info_file: Path,
     source_kind: str,
@@ -479,12 +591,20 @@ def build_video_row(
 ) -> Tuple[Dict[str, Any], Optional[str]]:
     stem = info_stem(info_file)
     id_from_stem = youtube_id_from_stem(stem)
-    names = dir_names(info_file.parent, cache)
+    names = dir_names(info_file.parent, cache, strict=True)
 
     with info_file.open("r", encoding="utf-8", errors="replace") as f:
         data = json.load(f)
 
-    media_file = find_media_file(info_file.parent, stem, names)
+    if not isinstance(data, dict):
+        raise ValueError("Metadata must be a JSON object")
+
+    video_id = clean_text(data.get("id") or id_from_stem, 200)
+    media_file = find_media_file(info_file.parent, stem, names, video_id)
+    if media_file is None and info_file.parent != collection_dir:
+        media_file = find_media_file(
+            collection_dir, stem, dir_names(collection_dir, cache, strict=True), video_id,
+        )
     thumb_file = find_thumbnail(info_file.parent, stem, names)
 
     info_stat = info_file.stat()
@@ -568,6 +688,7 @@ def build_video_row(
         ) else 0,
         "tags": compact_json(data.get("tags")),
         "categories": compact_json(data.get("categories")),
+        **media_filter_metadata(data, info_file, media_file, cache),
     }
 
     collection_title = guess_collection_title(
@@ -594,11 +715,56 @@ def insert_video(con: sqlite3.Connection, row: Dict[str, Any]) -> None:
     )
 
 
+def stable_video_id(con: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    identity = con.execute(
+        """
+        SELECT id FROM main.video_identities
+        WHERE info_rel = ? AND collection_rel = ?
+          AND (youtube_id IS ? OR youtube_id IS NULL OR ? IS NULL)
+        ORDER BY id DESC LIMIT 1
+        """,
+        (row["info_rel"], row["collection_rel"], row["youtube_id"], row["youtube_id"]),
+    ).fetchone()
+    if identity:
+        con.execute(
+            "UPDATE main.video_identities SET youtube_id = COALESCE(?, youtube_id) WHERE id = ?",
+            (row["youtube_id"], identity["id"]),
+        )
+        return int(identity["id"])
+
+    if row["youtube_id"]:
+        candidates = con.execute(
+            """
+            SELECT id, info_rel FROM main.video_identities
+            WHERE collection_rel = ? AND youtube_id = ?
+              AND id NOT IN (SELECT id FROM main.videos)
+            """,
+            (row["collection_rel"], row["youtube_id"]),
+        ).fetchall()
+        # A renamed entry may reclaim its link only when the old path is gone
+        # and the match is unambiguous. Copies in other collections stay distinct.
+        candidates = [r for r in candidates if not (ROOT / r["info_rel"]).exists()]
+        if len(candidates) == 1:
+            video_id = int(candidates[0]["id"])
+            con.execute(
+                "UPDATE main.video_identities SET info_rel = ? WHERE id = ?",
+                (row["info_rel"], video_id),
+            )
+            return video_id
+
+    cursor = con.execute(
+        "INSERT INTO main.video_identities (info_rel, collection_rel, youtube_id) VALUES (?, ?, ?)",
+        (row["info_rel"], row["collection_rel"], row["youtube_id"]),
+    )
+    return int(cursor.lastrowid)
+
+
 def scan_collection(
     con: sqlite3.Connection,
     source_kind: str,
     collection_dir: Path,
     cache: Dict[str, List[str]],
+    on_issue: Optional[Callable[[Path, Exception], Optional[Dict[str, Any]]]] = None,
 ) -> Tuple[int, int, int]:
     collection_name = collection_dir.name
     collection_rel = relpath(collection_dir)
@@ -611,7 +777,7 @@ def scan_collection(
     collection_thumb: Optional[str] = None
 
     if source_kind == "channels":
-        names = dir_names(collection_dir, cache)
+        names = dir_names(collection_dir, cache, strict=True)
         avatar_file = find_channel_avatar(collection_dir, names)
         if avatar_file:
             collection_thumb = relpath(avatar_file)
@@ -625,13 +791,25 @@ def scan_collection(
                 collection_name=collection_name,
                 cache=cache,
             )
+        except OSError as exc:
+            if on_issue:
+                on_issue(info_file, exc)
+            raise
         except Exception as exc:
-            print(f"[WARN] failed reading {info_file}: {exc}", file=sys.stderr)
-            continue
+            if on_issue:
+                row = on_issue(info_file, exc)
+                if row is None:
+                    continue
+                title_guess = None
+            else:
+                print(f"[WARN] failed reading {info_file}: {exc}", file=sys.stderr)
+                continue
 
         try:
             insert_video(con, row)
-        except sqlite3.IntegrityError:
+        except sqlite3.IntegrityError as exc:
+            if on_issue:
+                on_issue(info_file, exc)
             continue
 
         inserted += 1
@@ -682,12 +860,93 @@ def scan_collection(
     return item_count, media_count, inserted
 
 
+def reindex_directory_identity(path: Path) -> Tuple[int, int]:
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError(f"Media path is not a directory: {path}")
+    return info.st_dev, info.st_ino
+
+
+def validate_reindex_sources(
+    con: sqlite3.Connection,
+    available_sources: set[str],
+    directory_identities: Dict[Path, Tuple[int, int]],
+) -> None:
+    for path, identity in directory_identities.items():
+        try:
+            current_identity = reindex_directory_identity(path)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"Media directory is unavailable: {path}. Existing catalog unchanged."
+            ) from exc
+        if current_identity != identity:
+            raise RuntimeError(
+                f"Media directory changed during reindex: {path}. Existing catalog unchanged."
+            )
+
+    indexed_sources = {
+        str(row["source_kind"])
+        for row in con.execute("SELECT DISTINCT source_kind FROM collections")
+    }
+    missing_sources = indexed_sources - available_sources
+    if missing_sources:
+        names = ", ".join(sorted(missing_sources))
+        raise RuntimeError(
+            f"Previously indexed media folders are missing: {names}. "
+            "Check that the media disk is mounted. Existing catalog unchanged."
+        )
+
+
+def publish_reindex(
+    staged_path: Path,
+    available_sources: set[str],
+    directory_identities: Dict[Path, Tuple[int, int]],
+) -> None:
+    con = connect_db()
+    try:
+        con.execute("ATTACH DATABASE ? AS next_catalog", (str(staged_path),))
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            validate_reindex_sources(con, available_sources, directory_identities)
+            has_current_items = con.execute("SELECT 1 FROM main.videos LIMIT 1").fetchone()
+            has_next_items = con.execute("SELECT 1 FROM next_catalog.videos LIMIT 1").fetchone()
+            if has_current_items and not has_next_items:
+                raise RuntimeError(
+                    "The scan found no readable metadata files. Check the media folders and disk. "
+                    "Existing catalog unchanged."
+                )
+
+            # Keep readers on the previous catalog until both tables are ready.
+            con.execute("DELETE FROM main.videos")
+            con.execute("DELETE FROM main.collections")
+            video_columns = ",".join(["id"] + VIDEO_COLS)
+            placeholders = ",".join(["?"] * (len(VIDEO_COLS) + 1))
+            for staged_row in con.execute("SELECT * FROM next_catalog.videos ORDER BY id"):
+                row = dict(staged_row)
+                video_id = stable_video_id(con, row)
+                con.execute(
+                    f"INSERT INTO main.videos ({video_columns}) VALUES ({placeholders})",
+                    [video_id] + [row[col] for col in VIDEO_COLS],
+                )
+            collection_columns = (
+                "id,source_kind,name,rel_path,title,thumb_rel,item_count,"
+                "media_count,latest_mtime,updated_at"
+            )
+            con.execute(
+                f"INSERT INTO main.collections ({collection_columns}) "
+                f"SELECT {collection_columns} FROM next_catalog.collections"
+            )
+            con.execute("DELETE FROM main.index_issues")
+            con.execute("INSERT INTO main.index_issues SELECT * FROM next_catalog.index_issues")
+    finally:
+        con.close()
+
+
 def reindex(
     on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     emit_output: bool = True,
 ) -> Dict[str, Any]:
-    if not ROOT.exists():
-        raise RuntimeError(f"YT_ROOT does not exist: {ROOT}")
+    directory_identities = {ROOT: reindex_directory_identity(ROOT)}
 
     def publish(**payload: Any) -> None:
         if not on_progress:
@@ -703,15 +962,36 @@ def reindex(
         publish(message=message)
 
     collections_by_source: Dict[str, List[Path]] = {}
+    available_sources: set[str] = set()
     collections_total = 0
     for source_kind in ("playlists", "channels"):
         source_dir = ROOT / source_kind
-        if source_dir.exists():
-            dirs = sorted(p for p in source_dir.iterdir() if p.is_dir())
-        else:
+        try:
+            identity = reindex_directory_identity(source_dir)
+        except FileNotFoundError:
             dirs = []
+        else:
+            available_sources.add(source_kind)
+            directory_identities[source_dir] = identity
+            with os.scandir(source_dir) as entries:
+                dirs = sorted(Path(entry.path) for entry in entries if entry.is_dir())
+            for path in dirs:
+                directory_identities[path] = reindex_directory_identity(path)
         collections_by_source[source_kind] = dirs
         collections_total += len(dirs)
+
+    if not available_sources:
+        raise RuntimeError(
+            f"No channels/ or playlists/ folder found in {ROOT}. "
+            "Check that the media disk is mounted. Existing catalog unchanged."
+        )
+
+    init_db(reset=False)
+    con = connect_db()
+    try:
+        validate_reindex_sources(con, available_sources, directory_identities)
+    finally:
+        con.close()
 
     publish(
         status="running",
@@ -725,8 +1005,6 @@ def reindex(
         current_collection="",
     )
 
-    init_db(reset=False)
-    con = connect_db()
     cache: Dict[str, List[str]] = {}
 
     started = time.time()
@@ -734,78 +1012,97 @@ def reindex(
     total_media = 0
     total_info = 0
     done_collections = 0
+    issue_count = 0
+    issues: List[Dict[str, Any]] = []
 
-    try:
+    with tempfile.TemporaryDirectory(prefix=".localtube-reindex-", dir=DB_PATH.parent) as work_dir:
+        staged_path = Path(work_dir) / "catalog.sqlite3"
+        init_db(db_path=staged_path)
+        con = connect_db(staged_path)
+        previous = connect_db()
+
+        def report_issue(info_file: Path, exc: Exception) -> Optional[Dict[str, Any]]:
+            nonlocal issue_count
+            path = info_file.relative_to(ROOT).as_posix()
+            old_row = previous.execute(
+                "SELECT * FROM videos WHERE info_rel = ?", (path,)
+            ).fetchone()
+            retained = old_row is not None and not isinstance(exc, (OSError, sqlite3.IntegrityError))
+            action = (
+                "Check the media disk and file permissions, then run reindexing again."
+                if isinstance(exc, OSError)
+                else "Fix this metadata file, then run reindexing again."
+            )
+            issue = {"path": path, "message": str(exc), "action": action, "retained": retained}
+            issue_count += 1
+            issues.append(issue)
+            if len(issues) > REINDEX_ISSUE_HISTORY:
+                del issues[0]
+            con.execute(
+                "INSERT OR REPLACE INTO index_issues (path, message, action, retained) VALUES (?, ?, ?, ?)",
+                (path, str(exc), action, int(retained)),
+            )
+            log(f"[WARN] {path}: {exc}", stderr=True)
+            publish(issue_count=issue_count, issues=list(issues))
+            return dict(old_row) if retained else None
+
+        try:
+            for source_kind in ("playlists", "channels"):
+                if source_kind not in available_sources:
+                    continue
+
+                for collection_dir in collections_by_source[source_kind]:
+                    publish(
+                        status="running",
+                        phase="scanning",
+                        current_source=source_kind,
+                        current_collection=collection_dir.name,
+                        collections_done=done_collections,
+                        collections_total=collections_total,
+                        total_items=total_items,
+                        total_media=total_media,
+                        total_info=total_info,
+                    )
+
+                    item_count, media_count, inserted = scan_collection(
+                        con=con,
+                        source_kind=source_kind,
+                        collection_dir=collection_dir,
+                        cache=cache,
+                        on_issue=report_issue,
+                    )
+                    con.commit()
+
+                    total_items += item_count
+                    total_media += media_count
+                    total_info += inserted
+                    done_collections += 1
+
+                    summary_line = (
+                        f"[{source_kind}] {collection_dir.name}: "
+                        f"{item_count} visible items, {media_count} media files, "
+                        f"{inserted} info json"
+                    )
+                    log(summary_line)
+                    publish(
+                        status="running",
+                        phase="scanning",
+                        current_source=source_kind,
+                        current_collection=collection_dir.name,
+                        last_collection=summary_line,
+                        collections_done=done_collections,
+                        collections_total=collections_total,
+                        total_items=total_items,
+                        total_media=total_media,
+                        total_info=total_info,
+                    )
+        finally:
+            con.close()
+            previous.close()
+
         publish(
             status="running",
-            phase="resetting",
-            current_source="",
-            current_collection="",
-        )
-        con.executescript(
-            """
-            DELETE FROM videos;
-            DELETE FROM collections;
-            DELETE FROM sqlite_sequence
-            WHERE name IN ('videos', 'collections');
-            """
-        )
-        con.commit()
-
-        for source_kind in ("playlists", "channels"):
-            source_dir = ROOT / source_kind
-            if not source_dir.exists():
-                log(f"[WARN] missing {source_dir}", stderr=True)
-                continue
-
-            for collection_dir in collections_by_source.get(source_kind, []):
-                publish(
-                    status="running",
-                    phase="scanning",
-                    current_source=source_kind,
-                    current_collection=collection_dir.name,
-                    collections_done=done_collections,
-                    collections_total=collections_total,
-                    total_items=total_items,
-                    total_media=total_media,
-                    total_info=total_info,
-                )
-
-                item_count, media_count, inserted = scan_collection(
-                    con=con,
-                    source_kind=source_kind,
-                    collection_dir=collection_dir,
-                    cache=cache,
-                )
-                con.commit()
-
-                total_items += item_count
-                total_media += media_count
-                total_info += inserted
-                done_collections += 1
-
-                summary_line = (
-                    f"[{source_kind}] {collection_dir.name}: "
-                    f"{item_count} visible items, {media_count} media files, "
-                    f"{inserted} info json"
-                )
-                log(summary_line)
-                publish(
-                    status="running",
-                    phase="scanning",
-                    current_source=source_kind,
-                    current_collection=collection_dir.name,
-                    last_collection=summary_line,
-                    collections_done=done_collections,
-                    collections_total=collections_total,
-                    total_items=total_items,
-                    total_media=total_media,
-                    total_info=total_info,
-                )
-
-        publish(
-            status="running",
-            phase="vacuum",
+            phase="publishing",
             current_source="",
             current_collection="",
             collections_done=done_collections,
@@ -814,10 +1111,7 @@ def reindex(
             total_media=total_media,
             total_info=total_info,
         )
-        con.execute("VACUUM")
-        con.commit()
-    finally:
-        con.close()
+        publish_reindex(staged_path, available_sources, directory_identities)
 
     elapsed = time.time() - started
     result = {
@@ -827,6 +1121,8 @@ def reindex(
         "collections_total": collections_total,
         "collections_done": done_collections,
         "elapsed": elapsed,
+        "issue_count": issue_count,
+        "issues": issues,
     }
     publish(
         status="completed",
@@ -936,13 +1232,17 @@ def rows_to_dicts(rows: Iterable[sqlite3.Row]) -> List[Dict[str, Any]]:
 
 def get_stats(con: sqlite3.Connection) -> Dict[str, Any]:
     v = con.execute(
-        """
+        f"""
+        WITH unique_videos AS (
+            SELECT {video_group_key('entry')} AS group_key,
+                MAX(media_rel IS NOT NULL) AS available
+            FROM videos AS entry WHERE is_collection_meta = 0
+            GROUP BY group_key
+        )
         SELECT
             COUNT(*) AS videos,
-            COALESCE(SUM(CASE WHEN media_rel IS NOT NULL THEN 1 ELSE 0 END), 0)
-                AS media
-        FROM videos
-        WHERE is_collection_meta = 0
+            COALESCE(SUM(available), 0) AS media
+        FROM unique_videos
         """
     ).fetchone()
 
@@ -963,6 +1263,37 @@ def get_stats(con: sqlite3.Connection) -> Dict[str, Any]:
         "channels": int(c["channels"] or 0),
         "playlists": int(c["playlists"] or 0),
     }
+
+
+def enrich_collection_counts(
+    con: sqlite3.Connection, collections: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if not collections:
+        return []
+    placeholders = ",".join("?" for _ in collections)
+    counts = {
+        row["collection_rel"]: dict(row) for row in con.execute(
+            catalog_cte(VIDEO_COLS) + f""",
+            collection_videos AS (
+                SELECT collection_rel, video_group_key,
+                    MAX(media_rel IS NOT NULL) AS available
+                FROM resolved_videos
+                WHERE is_collection_meta = 0 AND collection_rel IN ({placeholders})
+                GROUP BY collection_rel, video_group_key
+            )
+            SELECT collection_rel, COUNT(*) AS item_count,
+                SUM(available) AS media_count
+            FROM collection_videos GROUP BY collection_rel
+            """,
+            [collection["rel_path"] for collection in collections],
+        )
+    }
+    result = []
+    for collection in collections:
+        count = counts.get(collection["rel_path"], {})
+        result.append(dict(collection, item_count=count.get("item_count", 0),
+                           media_count=count.get("media_count", 0)))
+    return result
 
 
 SORTS = {
@@ -1032,6 +1363,7 @@ def video_where(
     source_kind: str = "",
     collection_name: str = "",
     media: str = "all",
+    filters: Optional[VideoFilters] = None,
 ) -> Tuple[str, List[Any]]:
     where = ["is_collection_meta = 0"]
     params: List[Any] = []
@@ -1048,6 +1380,11 @@ def video_where(
         where.append("media_rel IS NOT NULL")
     elif media == "missing":
         where.append("media_rel IS NULL")
+
+    if filters is not None:
+        clauses, filter_params = filters.sql()
+        where.extend(clauses)
+        params.extend(filter_params)
 
     fields = [
         "title",
@@ -1094,25 +1431,26 @@ def fetch_video_page(
     sort: str = "downloaded",
     page: int = 1,
     items: str = "paged",
+    filters: Optional[VideoFilters] = None,
 ) -> Tuple[List[Dict[str, Any]], int, int, int]:
-    where_sql, params = video_where(q, source_kind, collection_name, media)
+    where_sql, params = video_where(q, source_kind, collection_name, media, filters)
     order_sql = SORTS.get(sort, SORTS["downloaded"])
     items_mode = normalize_items_mode(items)
     page_size = PAGE_SIZE if items_mode == "paged" else 0
+    grouped_sql = grouped_catalog_cte(VIDEO_COLS, where_sql)
 
     total = int(
         con.execute(
-            f"SELECT COUNT(*) FROM videos WHERE {where_sql}",
+            catalog_cte(VIDEO_COLS) + f"SELECT COUNT(DISTINCT video_group_key) FROM resolved_videos WHERE {where_sql}",
             params,
         ).fetchone()[0]
     )
 
     page, pages, offset = page_bounds(total, page, page_size)
 
-    query = f"""
+    query = grouped_sql + f"""
         SELECT *
-        FROM videos
-        WHERE {where_sql}
+        FROM grouped_videos
         ORDER BY {order_sql}
     """
     query_params = list(params)
@@ -1132,11 +1470,12 @@ def count_matching_videos(
     source_kind: str = "",
     collection_name: str = "",
     media: str = "all",
+    filters: Optional[VideoFilters] = None,
 ) -> int:
-    where_sql, params = video_where(q, source_kind, collection_name, media)
+    where_sql, params = video_where(q, source_kind, collection_name, media, filters)
     return int(
         con.execute(
-            f"SELECT COUNT(*) FROM videos WHERE {where_sql}",
+            catalog_cte(VIDEO_COLS) + f"SELECT COUNT(DISTINCT video_group_key) FROM resolved_videos WHERE {where_sql}",
             params,
         ).fetchone()[0]
     )
@@ -1148,18 +1487,25 @@ def select_matching_video_ids(
     source_kind: str = "",
     collection_name: str = "",
     media: str = "all",
+    filters: Optional[VideoFilters] = None,
 ) -> List[int]:
-    where_sql, params = video_where(q, source_kind, collection_name, media)
+    where_sql, params = video_where(q, source_kind, collection_name, media, filters)
     rows = con.execute(
-        f"""
+        grouped_catalog_cte(VIDEO_COLS, where_sql) + """
         SELECT id
-        FROM videos
-        WHERE {where_sql}
+        FROM grouped_videos
         ORDER BY COALESCE(timestamp, 0) DESC, id DESC
         """,
         params,
     ).fetchall()
     return [int(r["id"]) for r in rows]
+
+
+def request_video_filters(request: Request) -> VideoFilters:
+    try:
+        return VideoFilters.from_query(request.query_params)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def common_context(request: Request, con: sqlite3.Connection, **extra: Any) -> Dict[str, Any]:
@@ -1169,6 +1515,36 @@ def common_context(request: Request, con: sqlite3.Connection, **extra: Any) -> D
         "stats": get_stats(con),
     }
     ctx.update(extra)
+    filters = extra.get("filters")
+    if filters is not None:
+        values = filters.query_values()
+        languages = set(LANGUAGE_NAMES)
+        languages.update(
+            row[0] for row in con.execute("SELECT DISTINCT language FROM videos WHERE language IS NOT NULL AND language != ''")
+            if row[0] != "und"
+        )
+        if filters.language and filters.language != "und":
+            languages.add(filters.language)
+        ctx.update(
+            filter_values=values,
+            filter_query=urlencode(values),
+            filter_ranges=FILTER_RANGES,
+            filter_languages=sorted(((code, language_label(code)) for code in languages), key=lambda item: item[1]),
+            filter_metadata_pending=bool(con.execute(
+                "SELECT 1 FROM videos WHERE is_collection_meta = 0 AND has_subtitles IS NULL LIMIT 1"
+            ).fetchone()),
+            clear_filters_url=str(request.url.remove_query_params([*VideoFilters.__dataclass_fields__, "page"])),
+            source_filter_urls={kind: str(
+                request.url.remove_query_params(["page", "source"]).include_query_params(**({"source": kind} if kind else {}))
+            ) for kind in ("", "playlists", "channels")},
+            filter_form_values={
+                key: extra.get(context_key, "") for key, context_key in (
+                    ("q", "q"), ("source", "source"), ("media", "media"),
+                    ("sort", "sort"), ("view", "view_mode"), ("items", "items_mode"),
+                    ("collection_name", "collection_name"),
+                ) if context_key in extra
+            },
+        )
     return ctx
 
 
@@ -1368,7 +1744,7 @@ def resolve_extractor_args() -> List[str]:
     return ["--extractor-args", value]
 
 
-def build_retry_download_cmd(url: str) -> List[str]:
+def build_retry_download_cmd(url: str, output_template: Optional[str] = None) -> List[str]:
     yt_bin = resolve_yt_dlp_bin()
     if not yt_bin:
         raise RuntimeError(
@@ -1378,6 +1754,7 @@ def build_retry_download_cmd(url: str) -> List[str]:
     cmd = [
         yt_bin,
         "-i",
+        "--no-playlist",
         "--add-metadata",
         "--embed-subs",
         "--sub-langs",
@@ -1391,8 +1768,11 @@ def build_retry_download_cmd(url: str) -> List[str]:
         "--restrict-filenames",
         "--write-all-thumbnails",
         "--write-info-json",
+        "--no-simulate",
+        "--print",
+        'after_move:' + DOWNLOAD_OUTPUT_PREFIX + '{"id":%(id)j,"filepath":%(filepath)j}',
         "--output",
-        "%(title)s__%(id)s.%(ext)s",
+        output_template or "%(title)s__%(id)s.%(ext)s",
     ]
 
     js_runtimes = resolve_js_runtimes()
@@ -1467,7 +1847,59 @@ def output_tail(text: str, lines: int = 3) -> str:
     return " | ".join(items[-lines:])
 
 
-def refresh_video_state(con: sqlite3.Connection, video: Dict[str, Any]) -> None:
+def verified_media_path(path: Path, collection_dir: Path) -> Optional[Path]:
+    try:
+        resolved = path.resolve()
+        resolved.relative_to(ROOT)
+        resolved.relative_to(collection_dir)
+        if (
+            resolved.suffix.lower().lstrip(".") in MEDIA_EXTS
+            and not re.search(r"\.f\d+$", resolved.stem)
+            and resolved.is_file()
+            and resolved.stat().st_size > 0
+        ):
+            return resolved
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def downloaded_media_path(
+    output: str, video: Dict[str, Any], collection_dir: Path,
+) -> Optional[Path]:
+    reported = False
+    for line in reversed(output.splitlines()):
+        if not line.startswith(DOWNLOAD_OUTPUT_PREFIX):
+            continue
+        reported = True
+        try:
+            result = json.loads(line[len(DOWNLOAD_OUTPUT_PREFIX):])
+            if not isinstance(result, dict) or not isinstance(result.get("filepath"), str):
+                continue
+            if video.get("youtube_id") and str(result.get("id")) != video["youtube_id"]:
+                continue
+            path = Path(result["filepath"])
+            candidate = verified_media_path(collection_dir / path, collection_dir)
+            if candidate:
+                return candidate
+        except (ValueError, TypeError):
+            continue
+    if reported:
+        return None
+
+    info_file = ROOT / video["info_rel"]
+    for parent in dict.fromkeys([info_file.parent, collection_dir]):
+        candidate = find_media_file(
+            parent, info_stem(info_file), dir_names(parent, {}), video.get("youtube_id"),
+        )
+        if candidate and (verified := verified_media_path(candidate, collection_dir)):
+            return verified
+    return None
+
+
+def refresh_video_state(
+    con: sqlite3.Connection, video: Dict[str, Any], media_file: Optional[Path] = None,
+) -> None:
     info_rel = str(video.get("info_rel") or "")
     if not info_rel:
         return
@@ -1483,8 +1915,14 @@ def refresh_video_state(con: sqlite3.Connection, video: Dict[str, Any]) -> None:
 
     names = dir_names(info_file.parent, cache={})
     stem = info_stem(info_file)
-    media_file = find_media_file(info_file.parent, stem, names)
+    collection_dir = safe_collection_path(video["collection_rel"])
+    if media_file is None:
+        media_file = downloaded_media_path("", video, collection_dir)
+    if media_file is None or verified_media_path(media_file, collection_dir) is None:
+        raise RuntimeError("No complete local media file was found. Retry the download.")
     thumb_file = find_thumbnail(info_file.parent, stem, names)
+    if thumb_file is None:
+        thumb_file = find_thumbnail(media_file.parent, media_file.stem, dir_names(media_file.parent, {}))
 
     try:
         info_stat = info_file.stat()
@@ -1507,6 +1945,10 @@ def refresh_video_state(con: sqlite3.Connection, video: Dict[str, Any]) -> None:
         filesize = int(media_stat.st_size)
         ext = clean_text(media_file.suffix.lstrip("."), 32) if media_file else ext
 
+    with info_file.open("r", encoding="utf-8") as stream:
+        metadata = json.load(stream)
+    filter_metadata = media_filter_metadata(metadata, info_file, media_file, {})
+
     con.execute(
         """
         UPDATE videos
@@ -1515,7 +1957,10 @@ def refresh_video_state(con: sqlite3.Connection, video: Dict[str, Any]) -> None:
             thumb_rel = ?,
             ext = ?,
             filesize = ?,
-            mtime = ?
+            mtime = ?,
+            filename = ?,
+            language = ?,
+            has_subtitles = ?
         WHERE id = ?
         """,
         (
@@ -1524,6 +1969,9 @@ def refresh_video_state(con: sqlite3.Connection, video: Dict[str, Any]) -> None:
             ext,
             filesize,
             mtime,
+            media_file.name if media_file else video.get("filename"),
+            filter_metadata["language"],
+            filter_metadata["has_subtitles"],
             int(video["id"]),
         ),
     )
@@ -1574,6 +2022,7 @@ def recalc_collection_counts(
 def snapshot_reindex_job_locked(job: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(job)
     out["logs"] = [dict(item) for item in (job.get("logs") or [])]
+    out["issues"] = [dict(item) for item in (job.get("issues") or [])]
     return out
 
 
@@ -1734,6 +2183,8 @@ def start_reindex_job() -> Tuple[Dict[str, Any], bool]:
             "current_collection": "",
             "last_collection": "",
             "logs": [],
+            "issues": [],
+            "issue_count": 0,
         }
         append_reindex_log_locked(job, "Queued reindex job")
 
@@ -1790,6 +2241,7 @@ def snapshot_download_job(job_id: str) -> Optional[Dict[str, Any]]:
             return None
         out = dict(job)
         out["results"] = list(job.get("results") or [])
+        out["failures"] = list(job.get("failures") or [])
         return out
 
 
@@ -1818,6 +2270,7 @@ def start_download_job(
         "source_kind": source_kind,
         "collection_name": collection_name,
         "results": [],
+        "failures": [],
     }
 
     with download_jobs_lock:
@@ -1848,9 +2301,9 @@ def run_download_job(job_id: str, video_ids: List[int]) -> None:
     try:
         for video_id in video_ids:
             row = con.execute(
-                """
+                catalog_cte(VIDEO_COLS) + """
                 SELECT *
-                FROM videos
+                FROM resolved_videos
                 WHERE id = ? AND is_collection_meta = 0
                 """,
                 (video_id,),
@@ -1863,13 +2316,26 @@ def run_download_job(job_id: str, video_ids: List[int]) -> None:
                     "ok": False,
                     "detail": "Video not found in index",
                 }
+            elif row["media_rel"] and verified_media_path(ROOT / row["media_rel"], ROOT):
+                result = {
+                    "video_id": video_id,
+                    "title": row["title"] or row["basename"],
+                    "ok": True,
+                    "detail": "Local media is already available. No download needed.",
+                }
             else:
                 video = dict(row)
                 title = str(video.get("title") or video.get("basename") or video_id)
                 try:
-                    ok, detail = try_download_video(video)
+                    media_file, detail = try_download_video(video)
+                    ok = media_file is not None
                     if ok:
-                        refresh_video_state(con, video)
+                        refresh_video_state(con, video, media_file)
+                        indexed = con.execute(
+                            "SELECT media_rel FROM videos WHERE id = ?", (video_id,)
+                        ).fetchone()
+                        if not indexed or indexed["media_rel"] != relpath(media_file):
+                            raise RuntimeError("The downloaded file could not be linked to the catalog. Retry the download.")
                         source_kind = str(video.get("source_kind") or "")
                         collection_name = str(video.get("collection_name") or "")
                         if source_kind and collection_name:
@@ -1899,6 +2365,9 @@ def run_download_job(job_id: str, video_ids: List[int]) -> None:
                     job["ok"] = int(job.get("ok") or 0) + 1
                 else:
                     job["failed"] = int(job.get("failed") or 0) + 1
+                    failures = list(job.get("failures") or [])
+                    failures.append(result)
+                    job["failures"] = failures[-max(1, DOWNLOAD_RESULT_HISTORY):]
                 results = list(job.get("results") or [])
                 results.append(result)
                 if len(results) > DOWNLOAD_RESULT_HISTORY:
@@ -1928,17 +2397,23 @@ def run_download_job(job_id: str, video_ids: List[int]) -> None:
         con.close()
 
 
-def try_download_video(video: Dict[str, Any]) -> Tuple[bool, str]:
+def try_download_video(video: Dict[str, Any]) -> Tuple[Optional[Path], str]:
     target_url = retry_target_url(video)
     if not target_url:
-        return False, "Missing YouTube URL in metadata"
+        return None, "Missing YouTube URL in metadata. Check the info.json file and retry."
 
     collection_rel = str(video.get("collection_rel") or "").strip()
     if not collection_rel:
-        return False, "Missing collection path"
+        return None, "Missing collection path. Run reindexing and retry."
 
     collection_dir = safe_collection_path(collection_rel)
-    cmd = build_retry_download_cmd(target_url)
+    info_file = (ROOT / video["info_rel"]).resolve()
+    try:
+        output_stem = (info_file.parent / info_stem(info_file)).relative_to(collection_dir)
+    except ValueError as exc:
+        raise RuntimeError("Metadata path is outside its collection") from exc
+    output_template = output_stem.as_posix().replace("%", "%%") + ".%(ext)s"
+    cmd = build_retry_download_cmd(target_url, output_template=output_template)
 
     started = time.time()
     proc = subprocess.run(
@@ -1980,11 +2455,9 @@ def try_download_video(video: Dict[str, Any]) -> Tuple[bool, str]:
             text=True,
             env=yt_exec_env(),
         )
-        if proc_retry.returncode == 0:
-            elapsed = time.time() - started
-            return True, f"ok ({elapsed:.1f}s)"
         proc = proc_retry
         full_out = proc.stdout or ""
+        elapsed = time.time() - started
 
     if proc.returncode != 0:
         detail = output_tail(proc.stdout or "", lines=4)
@@ -2012,10 +2485,16 @@ def try_download_video(video: Dict[str, Any]) -> Tuple[bool, str]:
         if hints:
             hint_text = " | Hint: " + " ; ".join(hints)
         if detail:
-            return False, f"yt-dlp exit {proc.returncode}: {detail}{hint_text}"
-        return False, f"yt-dlp exit {proc.returncode}{hint_text}"
+            return None, f"yt-dlp exit {proc.returncode}: {detail}{hint_text}"
+        return None, f"yt-dlp exit {proc.returncode}{hint_text}"
 
-    return True, f"ok ({elapsed:.1f}s)"
+    media_file = downloaded_media_path(full_out, video, collection_dir)
+    if media_file is None:
+        return None, (
+            "yt-dlp finished, but no complete matching media file was found. "
+            "Check the download output, disk space and permissions, then retry."
+        )
+    return media_file, f"Verified local media ({elapsed:.1f}s)"
 
 
 @app.get("/", name="home")
@@ -2029,6 +2508,7 @@ def home(
     view: str = "grid",
     items: str = "paged",
 ):
+    filters = request_video_filters(request)
     con = connect_db()
     try:
         source_kind = source if source in {"channels", "playlists"} else ""
@@ -2046,6 +2526,7 @@ def home(
             sort=sort_key,
             page=page,
             items=items_mode,
+            filters=filters,
         )
         missing_total = count_matching_videos(
             con=con,
@@ -2053,6 +2534,7 @@ def home(
             source_kind=source_kind,
             collection_name="",
             media="missing",
+            filters=filters,
         )
 
         latest_collections = rows_to_dicts(
@@ -2066,7 +2548,7 @@ def home(
                 """
             ).fetchall()
         )
-        latest_collections = enrich_collection_previews(latest_collections)
+        latest_collections = enrich_collection_previews(enrich_collection_counts(con, latest_collections))
 
         prev_url, next_url = page_links(request, page, pages)
 
@@ -2088,6 +2570,7 @@ def home(
             items_mode=items_mode,
             latest_collections=latest_collections,
             missing_total=missing_total,
+            filters=filters,
             active_nav=source_kind if source_kind else "home",
         )
     finally:
@@ -2144,7 +2627,11 @@ def collections_page(
                 params,
             ).fetchall()
         )
-        collections = enrich_collection_previews(collections)
+        collections = enrich_collection_previews(enrich_collection_counts(con, collections))
+        if sort not in {"title", "latest"}:
+            collections.sort(key=lambda row: (
+                -row["item_count"], str(row["title"] or row["name"]).casefold(),
+            ))
 
         ctx = common_context(
             request,
@@ -2174,6 +2661,7 @@ def missing_media_page(
     view: str = "list",
     items: str = "paged",
 ):
+    filters = request_video_filters(request)
     con = connect_db()
     try:
         source_kind = source if source in {"channels", "playlists"} else ""
@@ -2191,6 +2679,7 @@ def missing_media_page(
             sort=sort_key,
             page=page,
             items=items_mode,
+            filters=filters,
         )
         prev_url, next_url = page_links(request, page, pages)
 
@@ -2200,6 +2689,7 @@ def missing_media_page(
             source_kind="",
             collection_name=collection_name,
             media="missing",
+            filters=filters,
         )
         playlists_missing = count_matching_videos(
             con=con,
@@ -2207,6 +2697,7 @@ def missing_media_page(
             source_kind="playlists",
             collection_name=collection_name,
             media="missing",
+            filters=filters,
         )
         channels_missing = count_matching_videos(
             con=con,
@@ -2214,6 +2705,7 @@ def missing_media_page(
             source_kind="channels",
             collection_name=collection_name,
             media="missing",
+            filters=filters,
         )
 
         ctx = common_context(
@@ -2236,9 +2728,10 @@ def missing_media_page(
             all_missing=all_missing,
             playlists_missing=playlists_missing,
             channels_missing=channels_missing,
+            filters=filters,
             active_nav="missing",
             empty_title="No metadata-only videos found",
-            empty_message="All indexed videos already have local media files for these filters.",
+            empty_message="No metadata-only videos match these filters. Try changing or clearing the filters.",
         )
     finally:
         con.close()
@@ -2262,6 +2755,10 @@ def reindex_page(request: Request):
             source="",
             active_nav="reindex",
             reindex_job=latest_reindex_job(),
+            index_issue_count=con.execute("SELECT COUNT(*) FROM index_issues").fetchone()[0],
+            index_issues=rows_to_dicts(con.execute(
+                "SELECT * FROM index_issues ORDER BY path LIMIT ?", (REINDEX_ISSUE_HISTORY,)
+            ).fetchall()),
         )
     finally:
         con.close()
@@ -2284,6 +2781,7 @@ def collection_view(
     if source_kind not in {"channels", "playlists"}:
         raise HTTPException(status_code=404, detail="Unknown collection type")
 
+    filters = request_video_filters(request)
     con = connect_db()
     try:
         media_scope = media if media in {"all", "available", "missing"} else "all"
@@ -2303,7 +2801,7 @@ def collection_view(
         if not collection:
             raise HTTPException(status_code=404, detail="Collection not found")
 
-        collection_dict = dict(collection)
+        collection_dict = enrich_collection_counts(con, [dict(collection)])[0]
         collection_dict["preview_thumb_rel"] = collection_preview_thumb_rel(
             collection_dict,
             cache={},
@@ -2318,6 +2816,7 @@ def collection_view(
             sort=sort_key,
             page=page,
             items=items_mode,
+            filters=filters,
         )
         missing_total = count_matching_videos(
             con=con,
@@ -2325,6 +2824,7 @@ def collection_view(
             source_kind=source_kind,
             collection_name=collection_name,
             media="missing",
+            filters=filters,
         )
 
         prev_url, next_url = page_links(request, page, pages)
@@ -2346,6 +2846,7 @@ def collection_view(
             view_mode=view_mode,
             items_mode=items_mode,
             missing_total=missing_total,
+            filters=filters,
             source=source_kind,
             active_nav=source_kind,
         )
@@ -2359,9 +2860,9 @@ def sibling_subtitles(video: Dict[str, Any]) -> List[Dict[str, str]]:
     if not video.get("info_rel") or not video.get("basename"):
         return []
 
-    info_file = ROOT / video["info_rel"]
+    info_file = ROOT / (video.get("media_info_rel") or video["info_rel"])
     parent = info_file.parent
-    stem = video["basename"]
+    stem = video.get("media_basename") or video["basename"]
 
     try:
         names = os.listdir(parent)
@@ -2403,9 +2904,9 @@ def watch(request: Request, video_id: int):
     con = connect_db()
     try:
         video_row = con.execute(
-            """
+            catalog_cte(VIDEO_COLS) + """
             SELECT *
-            FROM videos
+            FROM resolved_videos
             WHERE id = ?
             """,
             (video_id,),
@@ -2418,38 +2919,46 @@ def watch(request: Request, video_id: int):
 
         related = rows_to_dicts(
             con.execute(
-                """
+                grouped_catalog_cte(VIDEO_COLS, """
+                    is_collection_meta = 0 AND video_group_key != ? AND collection_rel = ?
+                """) + """
                 SELECT *
-                FROM videos
-                WHERE
-                    is_collection_meta = 0
-                    AND id != ?
-                    AND collection_rel = ?
+                FROM grouped_videos
                 ORDER BY
                     CASE WHEN media_rel IS NOT NULL THEN 0 ELSE 1 END,
                     COALESCE(timestamp, 0) DESC,
                     COALESCE(mtime, 0) DESC
                 LIMIT 24
                 """,
-                (video_id, video["collection_rel"]),
+                (video["video_group_key"], video["collection_rel"]),
             ).fetchall()
         )
 
         if not related:
             related = rows_to_dicts(
                 con.execute(
-                    """
+                    grouped_catalog_cte(VIDEO_COLS, "is_collection_meta = 0 AND video_group_key != ?") + """
                     SELECT *
-                    FROM videos
-                    WHERE is_collection_meta = 0 AND id != ?
+                    FROM grouped_videos
                     ORDER BY
                         CASE WHEN media_rel IS NOT NULL THEN 0 ELSE 1 END,
                         COALESCE(mtime, 0) DESC
                     LIMIT 24
                     """,
-                    (video_id,),
+                    (video["video_group_key"],),
                 ).fetchall()
             )
+
+        video_collections = rows_to_dicts(con.execute(
+            catalog_cte(VIDEO_COLS) + """
+            SELECT DISTINCT entry.source_kind, entry.collection_name,
+                COALESCE(collection.title, entry.collection_name) AS title
+            FROM resolved_videos AS entry
+            LEFT JOIN collections AS collection ON collection.rel_path = entry.collection_rel
+            WHERE entry.video_group_key = ? AND entry.is_collection_meta = 0
+            ORDER BY entry.source_kind, title COLLATE NOCASE
+            """, (video["video_group_key"],),
+        ).fetchall())
 
         ctx = common_context(
             request,
@@ -2458,6 +2967,7 @@ def watch(request: Request, video_id: int):
             video=video,
             related=related,
             subtitles=sibling_subtitles(video),
+            video_collections=video_collections,
             source=video.get("source_kind") or "",
             q="",
             active_nav=(video.get("source_kind") or "home"),
@@ -2489,10 +2999,12 @@ def reindex_job_status(job_id: str):
 
 @app.post("/api/download/missing/all")
 def download_missing_all(
+    request: Request = None,
     q: str = "",
     source: str = "",
     collection_name: str = "",
 ):
+    filters = request_video_filters(request) if request is not None else VideoFilters()
     source_kind = source if source in {"channels", "playlists"} else ""
 
     con = connect_db()
@@ -2503,6 +3015,7 @@ def download_missing_all(
             source_kind=source_kind,
             collection_name=collection_name,
             media="missing",
+            filters=filters,
         )
     finally:
         con.close()
@@ -2533,9 +3046,9 @@ def download_missing_one(video_id: int):
     con = connect_db()
     try:
         row = con.execute(
-            """
+            catalog_cte(VIDEO_COLS) + """
             SELECT id, source_kind, collection_name
-            FROM videos
+            FROM resolved_videos
             WHERE id = ? AND is_collection_meta = 0 AND media_rel IS NULL
             """,
             (video_id,),

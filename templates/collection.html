@@ -17,13 +17,14 @@
     <div>
       <div class="eyebrow">{{ collection.source_kind }}</div>
       <h1>{{ collection.title or collection.name }}</h1>
-      <p>{{ collection.item_count|num }} items • {{ collection.media_count|num }} media files</p>
+      <p>{{ collection.item_count|num }} videos • {{ collection.media_count|num }} available</p>
       <code>{{ root }}/{{ collection.rel_path }}</code>
     </div>
   </section>
 
   <section class="page-head compact">
     <form class="sort-form" method="get">
+      {% include "_filter_values.html" %}
       <input type="search" name="q" value="{{ q }}" placeholder="Search inside collection">
       <select name="media" onchange="this.form.submit()">
         <option value="all" {% if media == "all" %}selected{% endif %}>All items</option>
@@ -65,14 +66,17 @@
             data-source="{{ collection.source_kind }}"
             data-collection-name="{{ collection.name }}"
             data-q="{{ q }}"
+            data-filter-query="{{ filter_query }}"
           >
             Try download all metadata-only ({{ missing_total|num }})
           </button>
-          <small>Runs only for this collection and current search.</small>
+          <small>Uses this collection, the current search and all active filters.</small>
         </div>
       {% endif %}
     </div>
   </section>
+
+  {% include "_filters.html" %}
 
   {% if view_mode == "list" %}
     {% include "_list.html" %}

@@ -2,44 +2,25 @@
 
 {% block content %}
   <section class="page-head">
-    <div>
-      <h1>
-        {% if source == "channels" %}
-          Channels
-        {% elif source == "playlists" %}
-          Playlists
-        {% elif q %}
-          Search results
-        {% else %}
-          Home
-        {% endif %}
-      </h1>
-
-      <p>
-        {{ total|num }} matching items
-        {% if q %} for <b>{{ q }}</b>{% endif %}
-        {% if media == "available" %} · with local media{% endif %}
-        {% if media == "missing" %} · metadata only{% endif %}
-      </p>
-
-      {% if missing_total > 0 %}
-        <div class="bulk-actions">
-          <button
-            type="button"
-            class="button"
-            data-download-missing-all
-            data-source="{{ source }}"
-            data-collection-name=""
-            data-q="{{ q }}"
-          >
-            Try download all metadata-only ({{ missing_total|num }})
-          </button>
-          <small>Uses current search and source filters.</small>
-        </div>
-      {% endif %}
-    </div>
+    {% if missing_total > 0 %}
+      <div class="bulk-actions">
+        <button
+          type="button"
+          class="button"
+          data-download-missing-all
+          data-source="{{ source }}"
+          data-collection-name=""
+          data-q="{{ q }}"
+          data-filter-query="{{ filter_query }}"
+        >
+          Try download all metadata-only ({{ missing_total|num }})
+        </button>
+        <small>Uses the current search and all active filters.</small>
+      </div>
+    {% endif %}
 
     <form class="sort-form" method="get">
+      {% include "_filter_values.html" %}
       <input type="hidden" name="q" value="{{ q }}">
       {% if source %}
         <input type="hidden" name="source" value="{{ source }}">
@@ -80,10 +61,12 @@
     </form>
   </section>
 
+  {% include "_filters.html" %}
+
   <nav class="chips">
-    <a class="chip {% if not source %}active{% endif %}" href="/?q={{ q|urlencode }}&sort={{ sort }}&media={{ media }}&view={{ view_mode }}&items={{ items_mode }}">All</a>
-    <a class="chip {% if source == 'playlists' %}active{% endif %}" href="/?source=playlists&q={{ q|urlencode }}&sort={{ sort }}&media={{ media }}&view={{ view_mode }}&items={{ items_mode }}">Playlists</a>
-    <a class="chip {% if source == 'channels' %}active{% endif %}" href="/?source=channels&q={{ q|urlencode }}&sort={{ sort }}&media={{ media }}&view={{ view_mode }}&items={{ items_mode }}">Channels</a>
+    <a class="chip {% if not source %}active{% endif %}" href="{{ source_filter_urls[''] }}">All</a>
+    <a class="chip {% if source == 'playlists' %}active{% endif %}" href="{{ source_filter_urls['playlists'] }}">Playlists</a>
+    <a class="chip {% if source == 'channels' %}active{% endif %}" href="{{ source_filter_urls['channels'] }}">Channels</a>
     <a class="chip" href="{{ url_for('collections_page') }}">Browse collections</a>
   </nav>
 
@@ -95,7 +78,7 @@
     </div>
   {% endif %}
 
-  {% if latest_collections and not q and page == 1 %}
+  {% if latest_collections and not q and not filters.active_count and page == 1 %}
     <h2 class="section-title">Recently updated collections</h2>
 
     <div class="collection-strip">

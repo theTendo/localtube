@@ -97,19 +97,60 @@ async function parseJsonResponse(response) {
   try {
     data = await response.json();
   } catch {
-    data = {};
+    throw new Error(`The server returned an unreadable response (${response.status}). Try again.`);
   }
   if (!response.ok) {
     const detail = typeof data.detail === "string" ? data.detail : `Request failed (${response.status})`;
     throw new Error(detail);
   }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("The server returned an invalid response. Try again.");
+  }
   return data;
+}
+
+function showTaskFeedback(button, message, failures = []) {
+  const container = button.closest(".bulk-actions, .video-actions, .button-row") || button.parentElement;
+  let panel = container.nextElementSibling;
+  if (!panel?.hasAttribute("data-task-feedback")) {
+    panel = document.createElement("section");
+    panel.className = "task-feedback";
+    panel.setAttribute("data-task-feedback", "");
+    panel.setAttribute("role", "status");
+    container.insertAdjacentElement("afterend", panel);
+  }
+  panel.replaceChildren();
+  const summary = document.createElement("p");
+  summary.textContent = message;
+  panel.append(summary);
+  if (failures.length) {
+    const list = document.createElement("ul");
+    list.className = "task-issue-list";
+    for (const failure of failures) {
+      const item = document.createElement("li");
+      const detail = document.createElement("p");
+      detail.textContent = `${failure.title || "Video"}: ${failure.detail || "Download failed"}`;
+      item.append(detail);
+      if (failure.video_id) {
+        const link = document.createElement("a");
+        link.href = `/watch/${encodeURIComponent(failure.video_id)}`;
+        link.textContent = "Open video and retry";
+        item.append(link);
+      }
+      list.append(item);
+    }
+    panel.append(list);
+  }
+  return panel;
 }
 
 async function pollDownloadJob(jobId, label) {
   while (true) {
     const response = await fetch(`/api/download/jobs/${encodeURIComponent(jobId)}`);
     const job = await parseJsonResponse(response);
+    if (!["queued", "running", "completed", "failed"].includes(job.status)) {
+      throw new Error("The download status could not be read. Retry or reconnect after checking the server.");
+    }
 
     if (job.status === "completed") {
       return job;
@@ -149,9 +190,10 @@ async function startSingleRetry(button) {
       ? result.results[result.results.length - 1]
       : null;
     const detail = last?.detail || "No media downloaded";
-    showToast(detail);
+    showTaskFeedback(button, `${detail} You can use Try download to retry.`);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    showTaskFeedback(button, `${msg} You can retry with the download button.`);
     showToast(msg);
   } finally {
     setButtonBusy(button, false);
@@ -168,9 +210,29 @@ function buildBulkRetryUrl(button) {
   if (source) query.set("source", source);
   if (collectionName) query.set("collection_name", collectionName);
 
+  const filters = new URLSearchParams(button.getAttribute("data-filter-query") || "");
+  filters.forEach((value, name) => query.set(name, value));
+
   const qs = query.toString();
   return qs ? `/api/download/missing/all?${qs}` : "/api/download/missing/all";
 }
+
+function validateFilterRanges(form) {
+  form.querySelectorAll("[data-filter-range]").forEach((range) => {
+    const [minimum, maximum] = range.querySelectorAll("input");
+    const reversed = minimum.value !== "" && maximum.value !== ""
+      && Number(minimum.value) > Number(maximum.value);
+    maximum.setCustomValidity(reversed ? "The maximum must be greater than or equal to the minimum." : "");
+  });
+}
+
+document.querySelectorAll("[data-video-filters]").forEach((form) => {
+  form.addEventListener("input", () => validateFilterRanges(form));
+  form.addEventListener("submit", (event) => {
+    validateFilterRanges(form);
+    if (!form.reportValidity()) event.preventDefault();
+  });
+});
 
 async function startBulkRetry(button) {
   if (!window.confirm("Start download retry for all metadata-only matches on this view?")) {
@@ -185,11 +247,25 @@ async function startBulkRetry(button) {
 
     const result = await pollDownloadJob(payload.job_id, "Bulk retry");
     showToast(`Done: ${result.ok}/${result.total} downloaded`);
-    if (result.ok > 0) {
+    if (result.failed > 0) {
+      const failures = Array.isArray(result.failures)
+        ? result.failures
+        : (Array.isArray(result.results) ? result.results : []).filter((item) => !item.ok);
+      const panel = showTaskFeedback(
+        button,
+        `${result.ok}/${result.total} downloaded; ${result.failed} failed. Recent failures are listed below. Retry individual videos, or run the batch again for remaining missing media.`,
+        failures,
+      );
+      const refresh = document.createElement("a");
+      refresh.href = window.location.href;
+      refresh.textContent = "Refresh library";
+      panel.append(refresh);
+    } else if (result.ok > 0) {
       setTimeout(() => window.location.reload(), 1100);
     }
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    showTaskFeedback(button, `${msg} Retry the batch once the problem is resolved.`);
     showToast(msg);
   } finally {
     setButtonBusy(button, false);
@@ -228,9 +304,17 @@ function reindexStatusText(job) {
   const status = String(job.status || "");
   if (status === "running") return "running";
   if (status === "queued") return "queued";
-  if (status === "completed") return "completed";
+  if (status === "completed") return job.issue_count ? "completed with issues" : "completed";
   if (status === "failed") return "failed";
   return "idle";
+}
+
+function showReindexError(panel, message) {
+  const errorNode = panel.querySelector("[data-reindex-error]");
+  const textNode = panel.querySelector("[data-reindex-error-message]");
+  if (errorNode) errorNode.hidden = false;
+  if (textNode) textNode.textContent = message;
+  setButtonBusy(panel.querySelector("[data-reindex-start]"), false);
 }
 
 function renderReindexJob(panel, job) {
@@ -267,6 +351,32 @@ function renderReindexJob(panel, job) {
   const infoFiles = Number(job.total_info || 0);
   const percent = reindexProgressPercent(job);
   const isRunning = job.status === "running" || job.status === "queued";
+  const issueCount = Number(job.issue_count || 0);
+  const issuesNode = panel.querySelector("[data-reindex-issues]");
+  const issueCountNode = panel.querySelector("[data-reindex-issue-count]");
+  const issueList = panel.querySelector("[data-reindex-issue-list]");
+  const errorNode = panel.querySelector("[data-reindex-error]");
+  if (errorNode) errorNode.hidden = job.status !== "failed";
+  if (job.status === "failed") showReindexError(panel, job.error || "Reindexing failed. Retry after resolving the problem.");
+  if (issuesNode) {
+    issuesNode.hidden = issueCount === 0;
+    if (issueCount) issuesNode.open = true;
+  }
+  if (issueCountNode) issueCountNode.textContent = String(issueCount);
+  if (issueList) {
+    issueList.replaceChildren();
+    for (const issue of (Array.isArray(job.issues) ? job.issues : [])) {
+      const item = document.createElement("li");
+      const path = document.createElement("code");
+      path.textContent = issue.path || "Metadata file";
+      const message = document.createElement("p");
+      message.textContent = issue.message || "Could not read metadata";
+      const action = document.createElement("p");
+      action.textContent = `${issue.action || "Fix the file and run reindexing again."}${issue.retained ? " Previous catalog entry kept." : ""}`;
+      item.append(path, message, action);
+      issueList.append(item);
+    }
+  }
 
   if (statusNode) {
     statusNode.textContent = reindexStatusText(job);
@@ -279,6 +389,8 @@ function renderReindexJob(panel, job) {
   if (currentNode) {
     if (job.status === "failed" && job.error) {
       currentNode.textContent = `Error: ${job.error}`;
+    } else if (job.phase === "publishing") {
+      currentNode.textContent = "Publishing the completed catalog...";
     } else if (job.current_source && job.current_collection) {
       currentNode.textContent = `Current: ${job.current_source}/${job.current_collection}`;
     } else if (job.last_collection) {
@@ -319,6 +431,9 @@ async function pollReindexJob(panel, jobId) {
   while (true) {
     const response = await fetch(`/api/reindex/jobs/${encodeURIComponent(jobId)}`);
     const job = await parseJsonResponse(response);
+    if (!["queued", "running", "completed", "failed"].includes(job.status)) {
+      throw new Error("The reindex status could not be read. Use Run reindexing to reconnect or retry.");
+    }
     renderReindexJob(panel, job);
     panel.dataset.reindexJobId = String(job.id || "");
 
@@ -342,6 +457,7 @@ function initReindexPanel(panel) {
   if (existingJobId) {
     pollReindexJob(panel, existingJobId).catch((error) => {
       const msg = error instanceof Error ? error.message : String(error);
+      showReindexError(panel, msg);
       showToast(msg);
     });
   } else {
@@ -350,7 +466,7 @@ function initReindexPanel(panel) {
 
   startButton.addEventListener("click", async () => {
     const ok = window.confirm(
-      "Reindex will rebuild the whole DB and replace current index data. Continue?"
+      "Rebuild the catalog from your media folders? The current catalog stays available until the new index is ready."
     );
     if (!ok) return;
 
@@ -377,6 +493,10 @@ function initReindexPanel(panel) {
       }
 
       const result = await pollReindexJob(panel, jobId);
+      if (result.issue_count > 0) {
+        showToast(`Reindex completed with ${result.issue_count} issues. Review the report below.`);
+        return;
+      }
       showToast(
         `Reindex done: ${Number(result.total_items || 0)} items, ${Number(result.total_media || 0)} media`
       );
@@ -385,11 +505,10 @@ function initReindexPanel(panel) {
       }, 1000);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
+      showReindexError(panel, msg);
       showToast(msg);
     } finally {
-      if (!startButton.disabled) {
-        setButtonBusy(startButton, false);
-      }
+      setButtonBusy(startButton, false);
     }
   });
 }

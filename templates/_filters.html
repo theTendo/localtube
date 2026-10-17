@@ -1,0 +1,55 @@
+<details class="filter-panel" {% if filters.active_count %}open{% endif %}>
+  <summary>
+    Filters{% if filters.active_count %} <span class="filter-count">{{ filters.active_count }} active</span>{% endif %}
+    <span class="filter-results">{{ total|num }} matching videos</span>
+  </summary>
+  <form class="advanced-filters" method="get" data-video-filters>
+    {% for name, value in filter_form_values.items() %}
+      <input type="hidden" name="{{ name }}" value="{{ value }}">
+    {% endfor %}
+    <div class="filter-fields">
+      {% for range in filter_ranges %}
+        <fieldset class="filter-range" data-filter-range>
+          <legend>{{ range.label }}</legend>
+          <div class="filter-range-inputs">
+            {% for bound, label in [('min', 'From'), ('max', 'To')] %}
+              {% set name = range.key ~ '_' ~ bound %}
+              <label>
+                <span>{{ label }}</span>
+                <input type="number" name="{{ name }}" value="{{ filter_values.get(name, '') }}"
+                       min="{{ range.min }}" max="{{ range.max }}" step="{{ range.step }}"
+                       aria-label="{{ range.label }}: {{ label|lower }}" placeholder="Any">
+              </label>
+            {% endfor %}
+          </div>
+        </fieldset>
+      {% endfor %}
+      <label class="filter-select">
+        <span>Audio language</span>
+        <select name="language">
+          <option value="">Any language</option>
+          <option value="und" {% if filters.language == 'und' %}selected{% endif %}>Unknown language</option>
+          {% for code, label in filter_languages %}
+            <option value="{{ code }}" {% if filters.language == code %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="filter-select">
+        <span>Subtitles</span>
+        <select name="subtitles">
+          <option value="">Any availability</option>
+          <option value="yes" {% if filters.subtitles == 'yes' %}selected{% endif %}>With local subtitle files</option>
+          <option value="no" {% if filters.subtitles == 'no' %}selected{% endif %}>Without local subtitle files</option>
+        </select>
+      </label>
+    </div>
+    <p class="filter-help">Ranges include both limits. Size uses the local file size, or the metadata estimate for missing media. Language uses audio metadata; subtitles count local SRT, VTT, ASS and SSA files, excluding embedded tracks.</p>
+    {% if filter_metadata_pending %}
+      <p class="filter-help">Some videos have no language or subtitle details yet. <a href="{{ url_for('reindex_page') }}">Reindex your library</a> to update them. Videos with unknown values are excluded when filtering by a range or subtitle availability.</p>
+    {% endif %}
+    <div class="filter-actions">
+      <button type="submit" class="button filter-apply">Apply filters</button>
+      <a class="button" href="{{ clear_filters_url }}">Clear filters</a>
+    </div>
+  </form>
+</details>

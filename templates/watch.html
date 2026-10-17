@@ -83,6 +83,15 @@
         </a>
       </div>
 
+      {% if video_collections|length > 1 %}
+        <div class="button-row" aria-label="Collections containing this video">
+          <span class="video-meta">In collections:</span>
+          {% for collection in video_collections %}
+            <a class="button button-small" href="{{ url_for('collection_view', source_kind=collection.source_kind, collection_name=collection.collection_name) }}">{{ collection.title }}</a>
+          {% endfor %}
+        </div>
+      {% endif %}
+
       <details class="details-box" open>
         <summary>Description</summary>
         <div class="description">{{ video.description or "No description." }}</div>
