@@ -13,7 +13,7 @@
   <section class="page-head">
     <div>
       <h1>Reindex</h1>
-      <p>Rebuild the local search database from <code>{{ root }}</code>.</p>
+      <p>Refresh the local search database from <code>{{ root }}</code>.</p>
     </div>
   </section>
 
@@ -22,7 +22,20 @@
     data-reindex-panel
     data-reindex-job-id="{% if reindex_job %}{{ reindex_job.id }}{% endif %}"
   >
-    <div class="reindex-toolbar">
+    <div class="sort-form reindex-toolbar">
+      <label>
+        Collection
+        <select data-reindex-collection>
+          <option value="">All collections</option>
+          {% for collection in reindex_collections|default([]) %}
+            <option value="{{ collection.rel_path }}" {% if reindex_job and reindex_job.source_kind|default('') == collection.source_kind and reindex_job.collection_name|default('') == collection.name %}selected{% endif %}>{{ 'Channel' if collection.source_kind == 'channels' else 'Playlist' }}: {{ collection.title or collection.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>
+        <input type="checkbox" data-reindex-full {% if reindex_job and reindex_job.force|default(false) %}checked{% endif %}>
+        Force full metadata read
+      </label>
       <button type="button" class="button" data-reindex-start>Run reindexing</button>
       <span class="eyebrow" data-reindex-state>
         {% if reindex_job %}
@@ -34,6 +47,8 @@
     </div>
 
     <p class="hint">
+      Unchanged metadata is reused. Each scan checks for changes to metadata, media, thumbnails and
+      subtitles. The first scan builds the cache; force a full read to refresh all metadata.
       Your current catalog stays available while the new index is prepared. It is replaced only
       after the scan succeeds. If reindexing fails, the previous catalog is kept.
     </p>
@@ -59,7 +74,10 @@
         {{ reindex_job.collections_done|default(0)|num }}/{{ reindex_job.collections_total|default(0)|num }} collections •
         {{ reindex_job.total_items|default(0)|num }} visible items •
         {{ reindex_job.total_media|default(0)|num }} media files •
-        {{ reindex_job.total_info|default(0)|num }} info JSON
+        {{ reindex_job.total_info|default(0)|num }} info JSON{% if reindex_job.files_read is defined %} •
+        {{ reindex_job.files_read|num }} metadata read{% endif %}{% if reindex_job.files_reused is defined %} •
+        {{ reindex_job.files_reused|num }} metadata reused{% endif %}{% if reindex_job.files_removed is defined %} •
+        {{ reindex_job.files_removed|num }} metadata removed{% endif %}
       {% else %}
         No reindex job yet.
       {% endif %}

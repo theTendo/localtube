@@ -21,6 +21,8 @@ def catalog_cte(columns: Iterable[str]) -> str:
     for column in ("id", *columns):
         if column in {"media_rel", "thumb_rel"}:
             expression = f"COALESCE(entry.{column}, media.{column})"
+        elif column == "is_paywalled":
+            expression = "MAX(COALESCE(entry.is_paywalled, 0), paywall.youtube_id IS NOT NULL)"
         elif column in media_fields:
             expression = (
                 f"CASE WHEN entry.media_rel IS NULL AND media.id IS NOT NULL "
@@ -48,6 +50,10 @@ def catalog_cte(columns: Iterable[str]) -> str:
             FROM videos AS candidate
             WHERE is_collection_meta = 0 AND media_rel IS NOT NULL
                 AND {VALID_VIDEO_ID.format(alias='candidate')}
+        ), paywalled_videos AS (
+            SELECT DISTINCT youtube_id FROM videos AS paid
+            WHERE is_collection_meta = 0 AND is_paywalled = 1
+                AND {VALID_VIDEO_ID.format(alias='paid')}
         ), resolved_videos AS (
             SELECT {', '.join(projections)}
             FROM videos AS entry
@@ -55,6 +61,9 @@ def catalog_cte(columns: Iterable[str]) -> str:
                 ON {valid_entry} AND preferred.youtube_id = entry.youtube_id
                 AND preferred.media_rank = 1 AND entry.is_collection_meta = 0
             LEFT JOIN videos AS media ON media.id = preferred.id
+            LEFT JOIN paywalled_videos AS paywall
+                ON {valid_entry} AND paywall.youtube_id = entry.youtube_id
+                AND entry.is_collection_meta = 0
         )
     """
 

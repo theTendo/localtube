@@ -8,9 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from fastapi import HTTPException
 from starlette.requests import Request
 
 import app
+from localtube import catalog, config, database, downloads, indexing, jobs
 
 
 class CatalogTestCase(unittest.TestCase):
@@ -30,12 +32,12 @@ class CatalogTestCase(unittest.TestCase):
             ("INCLUDE_CONFLICTS", False), ("download_jobs", {}),
             ("reindex_jobs", {}), ("reindex_active_job_id", None),
         ):
-            contexts.enter_context(patch.object(app, name, value))
+            contexts.enter_context(patch.object(config if name.isupper() else jobs, name, value))
         contexts.enter_context(patch.object(
-            app.subprocess, "run", side_effect=AssertionError("Unexpected external command in a test")
+            downloads.subprocess, "run", side_effect=AssertionError("Unexpected external command in a test")
         ))
         contexts.enter_context(patch.object(
-            app.threading, "Thread", side_effect=AssertionError("Unexpected background worker in a test")
+            jobs.threading, "Thread", side_effect=AssertionError("Unexpected background worker in a test")
         ))
 
         self.infos = {}
@@ -84,7 +86,7 @@ class CatalogTestCase(unittest.TestCase):
 
     def reindex(self):
         with contextlib.redirect_stderr(io.StringIO()):
-            return app.reindex(emit_output=False)
+            return indexing.reindex(emit_output=False)
 
     def request(self, path="/", **query):
         return Request({
@@ -95,20 +97,20 @@ class CatalogTestCase(unittest.TestCase):
         })
 
     def video(self, name):
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             row = con.execute("SELECT * FROM videos WHERE info_rel = ?", (
                 self.infos[name].relative_to(self.root).as_posix(),
             )).fetchone()
             return dict(row)
 
     def fetch(self, **filters):
-        with contextlib.closing(app.connect_db()) as con:
-            return app.fetch_video_page(con, **filters)
+        with contextlib.closing(database.connect_db()) as con:
+            return catalog.fetch_video_page(con, **filters)
 
     def names(self, rows):
         return [row["basename"].split("__", 1)[0] for row in rows]
 
     def assert_http_error(self, status, action, *args, **kwargs):
-        with self.assertRaises(app.HTTPException) as raised:
+        with self.assertRaises(HTTPException) as raised:
             action(*args, **kwargs)
         self.assertEqual(raised.exception.status_code, status)

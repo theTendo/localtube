@@ -10,6 +10,9 @@
         {% if source %} in {{ source }}{% endif %}
         {% if collection_name %} · collection <code>{{ collection_name }}</code>{% endif %}
       </p>
+      {% if paywalls_hidden|default(false) %}
+        <p>Paid and members-only videos without local media are hidden.</p>
+      {% endif %}
 
       {% if total > 0 %}
         <div class="bulk-actions">

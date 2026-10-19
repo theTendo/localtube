@@ -2,23 +2,6 @@
 
 {% block content %}
   <section class="page-head">
-    {% if missing_total > 0 %}
-      <div class="bulk-actions">
-        <button
-          type="button"
-          class="button"
-          data-download-missing-all
-          data-source="{{ source }}"
-          data-collection-name=""
-          data-q="{{ q }}"
-          data-filter-query="{{ filter_query }}"
-        >
-          Try download all metadata-only ({{ missing_total|num }})
-        </button>
-        <small>Uses the current search and all active filters.</small>
-      </div>
-    {% endif %}
-
     <form class="sort-form" method="get">
       {% include "_filter_values.html" %}
       <input type="hidden" name="q" value="{{ q }}">

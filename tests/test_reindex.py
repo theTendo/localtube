@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import app
+from localtube import config, database, indexing, jobs, metadata
+from localtube import media as media_files
 
 
 class ReindexTests(unittest.TestCase):
@@ -24,12 +25,12 @@ class ReindexTests(unittest.TestCase):
             ("DB_PATH", self.db_path),
             ("INCLUDE_CONFLICTS", False),
         ):
-            setting = patch.object(app, name, value)
+            setting = patch.object(config, name, value)
             setting.start()
             self.addCleanup(setting.stop)
         self.write_video("channels", "A", "original__aaaaaaaaaaa", "Original")
         self.write_video("channels", "B", "second__bbbbbbbbbbb", "Second")
-        app.reindex(emit_output=False)
+        indexing.reindex(emit_output=False)
         self.original = self.catalog()
 
     def write_video(self, source, collection, stem, title):
@@ -45,7 +46,7 @@ class ReindexTests(unittest.TestCase):
 
     def catalog(self, con=None):
         if con is None:
-            with contextlib.closing(app.connect_db()) as connection:
+            with contextlib.closing(database.connect_db()) as connection:
                 return self.catalog(connection)
         return {
             table: [tuple(row) for row in con.execute(f"SELECT * FROM {table} ORDER BY 1")]
@@ -66,7 +67,7 @@ class ReindexTests(unittest.TestCase):
             if event.get("status") == "running":
                 observations.append(self.catalog())
 
-        result = app.reindex(on_progress=progress, emit_output=False)
+        result = indexing.reindex(on_progress=progress, emit_output=False)
 
         self.assertTrue(observations)
         self.assertTrue(all(catalog == self.original for catalog in observations))
@@ -75,7 +76,7 @@ class ReindexTests(unittest.TestCase):
         self.assertEqual(result["total_items"], 3)
         self.assertEqual(result["total_media"], 3)
         self.assertEqual(result["collections_done"], 2)
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             self.assertEqual(con.execute("SELECT COUNT(*) FROM videos").fetchone()[0], 3)
             self.assertEqual(
                 con.execute("SELECT SUM(item_count) FROM collections").fetchone()[0], 3
@@ -84,7 +85,7 @@ class ReindexTests(unittest.TestCase):
         self.assertEqual(list(self.base.glob(".localtube-reindex-*")), [])
 
     def test_scan_failure_preserves_the_whole_previous_catalog(self):
-        original_scan = app.scan_collection
+        original_scan = indexing.scan_collection
         scanned = []
 
         def scan(*args, **kwargs):
@@ -94,16 +95,16 @@ class ReindexTests(unittest.TestCase):
             return original_scan(*args, **kwargs)
 
         self.write_video("channels", "A", "new__ccccccccccc", "New")
-        with patch.object(app, "scan_collection", side_effect=scan):
+        with patch.object(indexing, "scan_collection", side_effect=scan):
             with self.assertRaisesRegex(OSError, "disconnected"):
-                app.reindex(emit_output=False)
+                indexing.reindex(emit_output=False)
 
         self.assertEqual(scanned, ["A", "B"])
         self.assert_catalog_preserved()
 
     def test_publication_failure_rolls_back_both_tables_and_sequences(self):
         self.write_video("channels", "A", "new__ccccccccccc", "New")
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             con.execute(
                 "CREATE TRIGGER fail_publication BEFORE INSERT ON collections "
                 "BEGIN SELECT RAISE(ABORT, 'Publication failed'); END"
@@ -111,17 +112,17 @@ class ReindexTests(unittest.TestCase):
             con.commit()
 
         with self.assertRaisesRegex(sqlite3.IntegrityError, "Publication failed"):
-            app.reindex(emit_output=False)
+            indexing.reindex(emit_output=False)
 
         self.assert_catalog_preserved()
 
     def test_readers_with_an_open_snapshot_can_finish_after_publication(self):
         self.write_video("channels", "A", "new__ccccccccccc", "New")
-        with contextlib.closing(app.connect_db()) as reader:
+        with contextlib.closing(database.connect_db()) as reader:
             reader.execute("BEGIN")
             self.assertEqual(self.catalog(reader), self.original)
 
-            app.reindex(emit_output=False)
+            indexing.reindex(emit_output=False)
 
             self.assertEqual(self.catalog(reader), self.original)
             self.assertNotEqual(self.catalog(), self.original)
@@ -129,18 +130,18 @@ class ReindexTests(unittest.TestCase):
             self.assertEqual(self.catalog(reader), self.catalog())
 
     def test_live_database_is_writable_during_the_scan(self):
-        original_scan = app.scan_collection
+        original_scan = indexing.scan_collection
         writes = []
 
         def scan(*args, **kwargs):
-            with contextlib.closing(app.connect_db()) as con:
+            with contextlib.closing(database.connect_db()) as con:
                 with con:
                     con.execute("UPDATE videos SET view_count = 123 WHERE id = 1")
                 writes.append(con.execute("SELECT view_count FROM videos WHERE id = 1").fetchone()[0])
             return original_scan(*args, **kwargs)
 
-        with patch.object(app, "scan_collection", side_effect=scan):
-            app.reindex(emit_output=False)
+        with patch.object(indexing, "scan_collection", side_effect=scan):
+            indexing.reindex(emit_output=False)
 
         self.assertEqual(writes, [123, 123])
 
@@ -148,7 +149,7 @@ class ReindexTests(unittest.TestCase):
         shutil.rmtree(self.root)
 
         with self.assertRaises(FileNotFoundError):
-            app.reindex(emit_output=False)
+            indexing.reindex(emit_output=False)
 
         self.assert_catalog_preserved()
 
@@ -156,7 +157,7 @@ class ReindexTests(unittest.TestCase):
         shutil.rmtree(self.root / "channels")
 
         with self.assertRaisesRegex(RuntimeError, "No channels/ or playlists/"):
-            app.reindex(emit_output=False)
+            indexing.reindex(emit_output=False)
 
         self.assert_catalog_preserved()
 
@@ -165,18 +166,18 @@ class ReindexTests(unittest.TestCase):
         self.root.write_text("Not a media folder", encoding="utf-8")
 
         with self.assertRaisesRegex(RuntimeError, "not a directory"):
-            app.reindex(emit_output=False)
+            indexing.reindex(emit_output=False)
 
         self.assert_catalog_preserved()
 
     def test_missing_previously_indexed_source_preserves_catalog(self):
         self.write_video("playlists", "Playlist", "third__ccccccccccc", "Third")
-        app.reindex(emit_output=False)
+        indexing.reindex(emit_output=False)
         self.original = self.catalog()
         shutil.rmtree(self.root / "playlists")
 
         with self.assertRaisesRegex(RuntimeError, "Previously indexed media folders are missing"):
-            app.reindex(emit_output=False)
+            indexing.reindex(emit_output=False)
 
         self.assert_catalog_preserved()
 
@@ -185,7 +186,7 @@ class ReindexTests(unittest.TestCase):
             info.unlink()
 
         with self.assertRaisesRegex(RuntimeError, "scan found no readable metadata"):
-            app.reindex(emit_output=False)
+            indexing.reindex(emit_output=False)
 
         self.assert_catalog_preserved()
 
@@ -195,7 +196,7 @@ class ReindexTests(unittest.TestCase):
                 (self.root / "channels").rename(self.base / "disconnected")
 
         with self.assertRaisesRegex(RuntimeError, "directory is unavailable"):
-            app.reindex(on_progress=progress, emit_output=False)
+            indexing.reindex(on_progress=progress, emit_output=False)
 
         self.assert_catalog_preserved()
 
@@ -207,7 +208,7 @@ class ReindexTests(unittest.TestCase):
                 source.mkdir()
 
         with self.assertRaisesRegex(RuntimeError, "directory changed"):
-            app.reindex(on_progress=progress, emit_output=False)
+            indexing.reindex(on_progress=progress, emit_output=False)
 
         self.assert_catalog_preserved()
 
@@ -221,23 +222,23 @@ class ReindexTests(unittest.TestCase):
                 raise PermissionError("Nested folder is unreadable")
             return original_scandir(path)
 
-        with patch.object(app.os, "scandir", side_effect=scandir):
+        with patch.object(media_files.os, "scandir", side_effect=scandir):
             with self.assertRaisesRegex(PermissionError, "unreadable"):
-                app.reindex(emit_output=False)
+                indexing.reindex(emit_output=False)
 
         self.assert_catalog_preserved()
 
     def test_unreadable_metadata_aborts_the_scan(self):
-        original_build = app.build_video_row
+        original_build = metadata.build_video_row
 
         def build(*args, **kwargs):
             if kwargs["collection_name"] == "B":
                 raise PermissionError("Metadata is unreadable")
             return original_build(*args, **kwargs)
 
-        with patch.object(app, "build_video_row", side_effect=build):
+        with patch.object(metadata, "build_video_row", side_effect=build):
             with self.assertRaisesRegex(PermissionError, "unreadable"):
-                app.reindex(emit_output=False)
+                indexing.reindex(emit_output=False, force=True)
 
         self.assert_catalog_preserved()
 
@@ -249,36 +250,36 @@ class ReindexTests(unittest.TestCase):
                 raise PermissionError("Collection listing is unreadable")
             return original_listdir(path)
 
-        with patch.object(app.os, "listdir", side_effect=listdir):
+        with patch.object(media_files.os, "listdir", side_effect=listdir):
             with self.assertRaisesRegex(PermissionError, "unreadable"):
-                app.reindex(emit_output=False)
+                indexing.reindex(emit_output=False)
 
         self.assert_catalog_preserved()
 
     def test_web_job_reports_failure_and_preserves_catalog(self):
         job = {"id": "failed-job", "status": "queued", "logs": []}
-        with patch.object(app, "reindex_jobs", {job["id"]: job}), patch.object(
-            app, "reindex_active_job_id", job["id"]
-        ), patch.object(app, "scan_collection", side_effect=OSError("Disk disconnected")):
-            app.run_reindex_job(job["id"])
-            snapshot = app.snapshot_reindex_job(job["id"])
+        with patch.object(jobs, "reindex_jobs", {job["id"]: job}), patch.object(
+            jobs, "reindex_active_job_id", job["id"]
+        ), patch.object(indexing, "scan_collection", side_effect=OSError("Disk disconnected")):
+            jobs.run_reindex_job(job["id"])
+            snapshot = jobs.snapshot_reindex_job(job["id"])
             self.assertEqual(snapshot["status"], "failed")
             self.assertIn("disconnected", snapshot["error"])
-            self.assertIsNone(app.reindex_active_job_id)
+            self.assertIsNone(jobs.reindex_active_job_id)
 
         self.assert_catalog_preserved()
 
     def test_web_job_reports_completion_after_publication(self):
         self.write_video("channels", "A", "new__ccccccccccc", "New")
         job = {"id": "completed-job", "status": "queued", "logs": []}
-        with patch.object(app, "reindex_jobs", {job["id"]: job}), patch.object(
-            app, "reindex_active_job_id", job["id"]
+        with patch.object(jobs, "reindex_jobs", {job["id"]: job}), patch.object(
+            jobs, "reindex_active_job_id", job["id"]
         ):
-            app.run_reindex_job(job["id"])
-            snapshot = app.snapshot_reindex_job(job["id"])
+            jobs.run_reindex_job(job["id"])
+            snapshot = jobs.snapshot_reindex_job(job["id"])
             self.assertEqual(snapshot["status"], "completed")
             self.assertEqual(snapshot["total_items"], 3)
-            self.assertIsNone(app.reindex_active_job_id)
+            self.assertIsNone(jobs.reindex_active_job_id)
 
         self.assertNotEqual(self.catalog(), self.original)
         self.assertEqual(list(self.base.glob(".localtube-reindex-*")), [])
@@ -286,10 +287,10 @@ class ReindexTests(unittest.TestCase):
     def test_first_index_can_be_empty_with_a_valid_source_folder(self):
         empty_root = self.base / "empty"
         (empty_root / "playlists").mkdir(parents=True)
-        with patch.object(app, "ROOT", empty_root), patch.object(
-            app, "DB_PATH", self.base / "new.sqlite3"
+        with patch.object(config, "ROOT", empty_root), patch.object(
+            config, "DB_PATH", self.base / "new.sqlite3"
         ):
-            result = app.reindex(emit_output=False)
+            result = indexing.reindex(emit_output=False)
             self.assertEqual(result["total_info"], 0)
             self.assertEqual(result["collections_total"], 0)
 
@@ -301,13 +302,13 @@ class ReindexTests(unittest.TestCase):
         (folder / "normal.info.json").write_text("{}", encoding="utf-8")
         (folder / "normal.info.json.CONFLICT_copy").write_text("{}", encoding="utf-8")
         (folder / "CONFLICT_from_copy.info.json").write_text("{}", encoding="utf-8")
-        normal = set(app.iter_info_files(folder.parent))
+        normal = set(media_files.iter_info_files(folder.parent))
         self.assertIn(folder / "normal.info.json", normal)
         self.assertNotIn(folder / "CONFLICT_from_copy.info.json", normal)
         self.assertNotIn(folder / "normal.info.json.CONFLICT_copy", normal)
 
-        with patch.object(app, "INCLUDE_CONFLICTS", True):
-            conflicts = set(app.iter_info_files(folder.parent))
+        with patch.object(config, "INCLUDE_CONFLICTS", True):
+            conflicts = set(media_files.iter_info_files(folder.parent))
         self.assertEqual(len(conflicts - normal), 2)
 
 

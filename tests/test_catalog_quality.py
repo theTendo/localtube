@@ -8,9 +8,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi import HTTPException
 from starlette.requests import Request
 
 import app
+from localtube import config, database, downloads, indexing, jobs, metadata
+from localtube.routes import pages as page_routes
 
 
 class CatalogQualityTests(unittest.TestCase):
@@ -23,7 +26,7 @@ class CatalogQualityTests(unittest.TestCase):
         self.folder.mkdir(parents=True)
         for name, value in (("ROOT", self.root), ("DB_PATH", self.base / "catalog.sqlite3"),
                             ("INCLUDE_CONFLICTS", False), ("reindex_jobs", {}), ("download_jobs", {})):
-            setting = patch.object(app, name, value)
+            setting = patch.object(config if name.isupper() else jobs, name, value)
             setting.start()
             self.addCleanup(setting.stop)
         self.info = self.write_video("B__bbbbbbbbbbb", "bbbbbbbbbbb")
@@ -41,11 +44,11 @@ class CatalogQualityTests(unittest.TestCase):
 
     def reindex(self, **kwargs):
         with contextlib.redirect_stderr(io.StringIO()):
-            return app.reindex(emit_output=False, **kwargs)
+            return indexing.reindex(emit_output=False, **kwargs)
 
     def video(self, info=None):
         path = (info or self.info).relative_to(self.root).as_posix()
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             row = con.execute("SELECT * FROM videos WHERE info_rel = ?", (path,)).fetchone()
         return dict(row) if row else None
 
@@ -55,32 +58,32 @@ class CatalogQualityTests(unittest.TestCase):
                         "server": ("test", 80), "app": app.app, "router": app.app.router})
 
     def output(self, path, video_id="bbbbbbbbbbb"):
-        return app.DOWNLOAD_OUTPUT_PREFIX + json.dumps({"id": video_id, "filepath": str(path)})
+        return config.DOWNLOAD_OUTPUT_PREFIX + json.dumps({"id": video_id, "filepath": str(path)})
 
     def run_fake_download(self, output, returncode=0):
         video = self.video()
         completed = subprocess.CompletedProcess(["fake"], returncode, stdout=output)
-        with patch.object(app, "build_retry_download_cmd", return_value=["fake"]), patch.object(
-            app.subprocess, "run", return_value=completed
+        with patch.object(downloads, "build_retry_download_cmd", return_value=["fake"]), patch.object(
+            downloads.subprocess, "run", return_value=completed
         ):
-            return app.try_download_video(video)
+            return downloads.try_download_video(video)
 
     def test_adding_an_earlier_file_preserves_watch_links(self):
         self.write_video("A__aaaaaaaaaaa", "aaaaaaaaaaa")
         self.reindex()
         self.assertEqual(self.video()["id"], self.original_id)
-        response = app.watch(self.request(), self.original_id)
+        response = page_routes.watch(self.request(), self.original_id)
         self.assertEqual(response.context["video"]["youtube_id"], "bbbbbbbbbbb")
 
     def test_legacy_numeric_ids_are_migrated_without_changes(self):
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             con.execute("DROP TABLE video_identities")
             con.execute("UPDATE videos SET id = 301")
             con.commit()
         self.write_video("A__aaaaaaaaaaa", "aaaaaaaaaaa")
         self.reindex()
         self.assertEqual(self.video()["id"], 301)
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             new_id = con.execute("SELECT id FROM videos WHERE youtube_id='aaaaaaaaaaa'").fetchone()[0]
         self.assertGreater(new_id, 301)
 
@@ -90,8 +93,8 @@ class CatalogQualityTests(unittest.TestCase):
         other = self.write_video("A__aaaaaaaaaaa", "aaaaaaaaaaa")
         self.reindex()
         self.assertNotEqual(self.video(other)["id"], self.original_id)
-        with self.assertRaises(app.HTTPException) as raised:
-            app.watch(self.request(), self.original_id)
+        with self.assertRaises(HTTPException) as raised:
+            page_routes.watch(self.request(), self.original_id)
         self.assertEqual(raised.exception.status_code, 404)
         self.info.write_text(text)
         self.reindex()
@@ -142,8 +145,8 @@ class CatalogQualityTests(unittest.TestCase):
         path, detail = self.run_fake_download(self.output(media))
         self.assertEqual(path, media)
         self.assertIn("Verified", detail)
-        with contextlib.closing(app.connect_db()) as con:
-            app.refresh_video_state(con, self.video(), path)
+        with contextlib.closing(database.connect_db()) as con:
+            downloads.refresh_video_state(con, self.video(), path)
             con.commit()
         video = self.video()
         self.assertEqual(video["filename"], media.name)
@@ -182,7 +185,7 @@ class CatalogQualityTests(unittest.TestCase):
         other.write_bytes(b"other collection")
         for output in (self.output(valid, "aaaaaaaaaaa"), self.output(empty), self.output(partial),
                        self.output(fragment), self.output(outside), self.output(other),
-                       app.DOWNLOAD_OUTPUT_PREFIX + "{invalid"):
+                       config.DOWNLOAD_OUTPUT_PREFIX + "{invalid"):
             with self.subTest(output=output):
                 self.assertIsNone(self.run_fake_download(output)[0])
 
@@ -195,44 +198,44 @@ class CatalogQualityTests(unittest.TestCase):
         self.assertEqual(self.run_fake_download("already downloaded")[0], media)
 
     def test_download_retry_also_requires_a_verified_file(self):
-        with patch.object(app, "build_retry_download_cmd", return_value=["fake", "--extractor-args", "test"]), patch.object(
-            app.subprocess, "run", side_effect=[
+        with patch.object(downloads, "build_retry_download_cmd", return_value=["fake", "--extractor-args", "test"]), patch.object(
+            downloads.subprocess, "run", side_effect=[
                 subprocess.CompletedProcess([], 1, stdout="Only images are available for download"),
                 subprocess.CompletedProcess([], 0, stdout="skipped"),
             ]
         ):
-            self.assertIsNone(app.try_download_video(self.video())[0])
+            self.assertIsNone(downloads.try_download_video(self.video())[0])
 
     def test_download_preserves_nested_output_name_and_escapes_percent(self):
         info = self.write_video("100%__ccccccccccc", "ccccccccccc", self.folder / "nested")
         self.reindex()
-        with patch.object(app, "build_retry_download_cmd", return_value=["fake"]) as build, patch.object(
-            app.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="skipped")
+        with patch.object(downloads, "build_retry_download_cmd", return_value=["fake"]) as build, patch.object(
+            downloads.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="skipped")
         ):
-            app.try_download_video(self.video(info))
+            downloads.try_download_video(self.video(info))
         self.assertEqual(build.call_args.kwargs["output_template"], "nested/100%%__ccccccccccc.%(ext)s")
 
     def test_job_success_counts_only_files_linked_into_the_catalog(self):
         media = self.folder / "New__bbbbbbbbbbb.mp4"
         media.write_bytes(b"download")
         job = {"id": "download", "status": "queued", "results": [], "total": 1}
-        app.download_jobs[job["id"]] = job
-        with patch.object(app, "try_download_video", return_value=(media, "Verified")):
-            app.run_download_job(job["id"], [self.original_id])
+        jobs.download_jobs[job["id"]] = job
+        with patch.object(downloads, "try_download_video", return_value=(media, "Verified")):
+            jobs.run_download_job(job["id"], [self.original_id])
         self.assertEqual(job["ok"], 1)
         self.assertTrue(self.video()["media_rel"])
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             self.assertEqual(con.execute("SELECT media_count FROM collections").fetchone()[0], 1)
 
     def test_job_does_not_report_success_if_catalog_linking_fails(self):
         media = self.folder / "New__bbbbbbbbbbb.mp4"
         media.write_bytes(b"download")
         job = {"id": "download", "status": "queued", "results": [], "total": 1}
-        app.download_jobs[job["id"]] = job
-        with patch.object(app, "try_download_video", return_value=(media, "Verified")), patch.object(
-            app, "refresh_video_state", return_value=None
+        jobs.download_jobs[job["id"]] = job
+        with patch.object(downloads, "try_download_video", return_value=(media, "Verified")), patch.object(
+            downloads, "refresh_video_state", return_value=None
         ):
-            app.run_download_job(job["id"], [self.original_id])
+            jobs.run_download_job(job["id"], [self.original_id])
         self.assertEqual(job["failed"], 1)
         self.assertEqual(job.get("ok", 0), 0)
         self.assertIn("could not be linked", job["results"][0]["detail"])
@@ -241,13 +244,13 @@ class CatalogQualityTests(unittest.TestCase):
         other = self.write_video("Other__aaaaaaaaaaa", "aaaaaaaaaaa", media=True)
         self.reindex()
         job = {"id": "batch", "status": "queued", "results": [], "total": 2}
-        app.download_jobs[job["id"]] = job
-        with patch.object(app, "DOWNLOAD_RESULT_HISTORY", 1), patch.object(
-            app, "try_download_video", side_effect=[(None, "First download failed"),
+        jobs.download_jobs[job["id"]] = job
+        with patch.object(config, "DOWNLOAD_RESULT_HISTORY", 1), patch.object(
+            downloads, "try_download_video", side_effect=[(None, "First download failed"),
                                                    (other.with_name("Other__aaaaaaaaaaa.mp4"), "Verified")]
         ):
-            app.run_download_job(job["id"], [self.original_id, self.video(other)["id"]])
-        snapshot = app.snapshot_download_job(job["id"])
+            jobs.run_download_job(job["id"], [self.original_id, self.video(other)["id"]])
+        snapshot = jobs.snapshot_download_job(job["id"])
         self.assertTrue(snapshot["results"][0]["ok"])
         self.assertEqual(snapshot["failures"][0]["detail"], "First download failed")
 
@@ -260,7 +263,7 @@ class CatalogQualityTests(unittest.TestCase):
         self.assertTrue(result["issues"][0]["retained"])
         self.assertIn("run reindexing again", result["issues"][0]["action"])
         self.assertTrue(any(e.get("issue_count") == 1 for e in progress))
-        page = app.reindex_page(self.request())
+        page = page_routes.reindex_page(self.request())
         self.assertEqual(page.context["index_issue_count"], 1)
         self.assertIn(b"Previous catalog entry kept", page.body)
         self.assertIn(self.info.name.encode(), page.body)
@@ -274,18 +277,18 @@ class CatalogQualityTests(unittest.TestCase):
         self.assertIn("JSON object", result["issues"][0]["message"])
         broken.write_text(json.dumps({"id": "aaaaaaaaaaa", "duration": 10}))
         self.assertEqual(self.reindex()["issue_count"], 0)
-        self.assertEqual(app.reindex_page(self.request()).context["index_issue_count"], 0)
+        self.assertEqual(page_routes.reindex_page(self.request()).context["index_issue_count"], 0)
 
     def test_permission_failure_is_included_in_the_web_job_report(self):
-        original = app.build_video_row
+        original = metadata.build_video_row
         def unreadable(*args, **kwargs):
             if kwargs["info_file"] == self.info:
                 raise PermissionError("Read permission denied")
             return original(*args, **kwargs)
-        job = {"id": "reindex", "status": "queued", "logs": []}
-        app.reindex_jobs[job["id"]] = job
-        with patch.object(app, "build_video_row", side_effect=unreadable):
-            app.run_reindex_job(job["id"])
+        job = {"id": "reindex", "status": "queued", "logs": [], "force": True}
+        jobs.reindex_jobs[job["id"]] = job
+        with patch.object(metadata, "build_video_row", side_effect=unreadable):
+            jobs.run_reindex_job(job["id"])
         self.assertEqual(job["status"], "failed")
         self.assertEqual(job["issue_count"], 1)
         self.assertIn("permissions", job["issues"][0]["action"])
@@ -293,19 +296,19 @@ class CatalogQualityTests(unittest.TestCase):
     def test_issue_names_are_escaped_when_rendered(self):
         (self.folder / "<script>.info.json").write_text("bad")
         self.reindex()
-        page = app.reindex_page(self.request())
+        page = page_routes.reindex_page(self.request())
         self.assertIn(b"&lt;script&gt;.info.json", page.body)
         self.assertNotIn(b"<script>.info.json", page.body)
 
     def test_registry_updates_roll_back_when_publication_fails(self):
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             before = [tuple(r) for r in con.execute("SELECT * FROM video_identities")]
             con.execute("CREATE TRIGGER reject_catalog BEFORE INSERT ON collections BEGIN SELECT RAISE(ABORT, 'fail'); END")
             con.commit()
         self.write_video("A__aaaaaaaaaaa", "aaaaaaaaaaa")
         with self.assertRaises(sqlite3.IntegrityError):
             self.reindex()
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             self.assertEqual(before, [tuple(r) for r in con.execute("SELECT * FROM video_identities")])
 
 

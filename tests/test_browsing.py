@@ -3,7 +3,8 @@ import json
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
 
-import app
+from localtube import catalog, config, database
+from localtube.routes import pages as page_routes
 from tests.helpers import CatalogTestCase
 
 
@@ -22,8 +23,8 @@ class AssetParser(HTMLParser):
 
 class SearchTests(CatalogTestCase):
     def test_statistics_and_lists_exclude_collection_metadata(self):
-        with contextlib.closing(app.connect_db()) as con:
-            self.assertEqual(app.get_stats(con), {
+        with contextlib.closing(database.connect_db()) as con:
+            self.assertEqual(catalog.get_stats(con), {
                 "videos": 5, "media": 3, "channels": 2, "playlists": 1,
             })
         rows, total, _, _ = self.fetch(items="all")
@@ -99,21 +100,21 @@ class SearchTests(CatalogTestCase):
     def test_counts_and_bulk_selection_agree_with_filtered_results(self):
         filters = {"q": "orbit", "source_kind": "playlists", "media": "missing"}
         rows, total, _, _ = self.fetch(items="all", **filters)
-        with contextlib.closing(app.connect_db()) as con:
-            self.assertEqual(app.count_matching_videos(con, **filters), total)
-            self.assertEqual(app.select_matching_video_ids(con, **filters), [row["id"] for row in rows])
+        with contextlib.closing(database.connect_db()) as con:
+            self.assertEqual(catalog.count_matching_videos(con, **filters), total)
+            self.assertEqual(catalog.select_matching_video_ids(con, **filters), [row["id"] for row in rows])
 
 
 class PageTests(CatalogTestCase):
     def test_main_pages_render_with_real_catalog_data(self):
         for name, render in (
-            ("home", lambda: app.home(self.request())),
-            ("collections", lambda: app.collections_page(self.request("/collections"))),
-            ("collection", lambda: app.collection_view(self.request(), "channels", "Shared")),
-            ("missing", lambda: app.missing_media_page(self.request("/missing-media"))),
-            ("reindex", lambda: app.reindex_page(self.request("/reindex"))),
-            ("available video", lambda: app.watch(self.request(), self.video("alpha")["id"])),
-            ("missing video", lambda: app.watch(self.request(), self.video("beta")["id"])),
+            ("home", lambda: page_routes.home(self.request())),
+            ("collections", lambda: page_routes.collections_page(self.request("/collections"))),
+            ("collection", lambda: page_routes.collection_view(self.request(), "channels", "Shared")),
+            ("missing", lambda: page_routes.missing_media_page(self.request("/missing-media"))),
+            ("reindex", lambda: page_routes.reindex_page(self.request("/reindex"))),
+            ("available video", lambda: page_routes.watch(self.request(), self.video("alpha")["id"])),
+            ("missing video", lambda: page_routes.watch(self.request(), self.video("beta")["id"])),
         ):
             with self.subTest(page=name):
                 response = render()
@@ -123,7 +124,7 @@ class PageTests(CatalogTestCase):
 
     def test_page_links_preserve_search_filters_sort_and_display_mode(self):
         query = {"q": "orbit", "sort": "title", "view": "list", "media": "all"}
-        page = app.home(self.request(**query), **query)
+        page = page_routes.home(self.request(**query), **query)
         self.assertEqual(page.context["total"], 3)
         self.assertIsNone(page.context["prev_url"])
         params = parse_qs(urlsplit(page.context["next_url"]).query)
@@ -131,48 +132,48 @@ class PageTests(CatalogTestCase):
         self.assertIn(b'class="video-list"', page.body)
 
     def test_invalid_display_and_filter_values_fall_back_to_supported_modes(self):
-        page = app.home(self.request(), source="bad", media="bad", sort="bad", view="bad", items="bad")
+        page = page_routes.home(self.request(), source="bad", media="bad", sort="bad", view="bad", items="bad")
         for key, expected in (("source", ""), ("media", "all"), ("sort", "uploaded"),
                               ("view_mode", "grid"), ("items_mode", "paged")):
             self.assertEqual(page.context[key], expected)
         self.assertEqual(len(page.context["videos"]), 2)
 
     def test_collections_are_filtered_by_kind_and_search(self):
-        page = app.collections_page(self.request(), kind="channels", q="Shared")
+        page = page_routes.collections_page(self.request(), kind="channels", q="Shared")
         self.assertEqual([(row["source_kind"], row["name"]) for row in page.context["collections"]],
                          [("channels", "Shared")])
 
     def test_collections_with_the_same_name_keep_separate_contents(self):
         for kind, expected in (("channels", {"alpha", "beta"}), ("playlists", {"delta", "epsilon"})):
             with self.subTest(kind=kind):
-                page = app.collection_view(self.request(), kind, "Shared", items="all")
+                page = page_routes.collection_view(self.request(), kind, "Shared", items="all")
                 self.assertEqual(set(self.names(page.context["videos"])), expected)
 
     def test_unknown_collections_and_videos_return_not_found(self):
-        self.assert_http_error(404, app.collection_view, self.request(), "unknown", "Shared")
-        self.assert_http_error(404, app.collection_view, self.request(), "channels", "Unknown")
-        self.assert_http_error(404, app.watch, self.request(), 999999)
+        self.assert_http_error(404, page_routes.collection_view, self.request(), "unknown", "Shared")
+        self.assert_http_error(404, page_routes.collection_view, self.request(), "channels", "Unknown")
+        self.assert_http_error(404, page_routes.watch, self.request(), 999999)
 
     def test_missing_media_counts_respect_search_and_collection_filters(self):
-        page = app.missing_media_page(self.request(), q="garden", collection_name=" Shared ")
+        page = page_routes.missing_media_page(self.request(), q="garden", collection_name=" Shared ")
         self.assertEqual(self.names(page.context["videos"]), ["beta"])
         self.assertEqual((page.context["all_missing"], page.context["channels_missing"],
                           page.context["playlists_missing"]), (1, 1, 0))
 
     def test_watch_page_uses_local_media_or_offers_retry_for_missing_media(self):
-        available = app.watch(self.request(), self.video("alpha")["id"])
-        missing = app.watch(self.request(), self.video("beta")["id"])
+        available = page_routes.watch(self.request(), self.video("alpha")["id"])
+        missing = page_routes.watch(self.request(), self.video("beta")["id"])
         self.assertIn(b"<video", available.body)
         self.assertIn(self.video("alpha")["media_rel"].encode(), available.body)
         self.assertNotIn(b"<video", missing.body)
         self.assertIn(b"data-download-missing-one", missing.body)
 
     def test_related_videos_prefer_the_current_collection_and_exclude_metadata(self):
-        page = app.watch(self.request(), self.video("alpha")["id"])
+        page = page_routes.watch(self.request(), self.video("alpha")["id"])
         self.assertEqual(self.names(page.context["related"]), ["beta"])
 
     def test_related_videos_fall_back_to_other_collections(self):
-        page = app.watch(self.request(), self.video("gamma")["id"])
+        page = page_routes.watch(self.request(), self.video("gamma")["id"])
         self.assertEqual(set(self.names(page.context["related"])), {"alpha", "beta", "delta", "epsilon"})
 
     def test_imported_metadata_keeps_its_language_and_is_escaped_in_pages(self):
@@ -182,8 +183,8 @@ class PageTests(CatalogTestCase):
         self.infos["alpha"].write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         self.reindex()
         self.assertEqual(self.video("alpha")["title"], title)
-        for page in (app.home(self.request(), view="list", items="all"),
-                     app.watch(self.request(), self.video("alpha")["id"])):
+        for page in (page_routes.home(self.request(), view="list", items="all"),
+                     page_routes.watch(self.request(), self.video("alpha")["id"])):
             self.assertIn("Observación".encode(), page.body)
             self.assertIn(b"&lt;script&gt;", page.body)
             self.assertNotIn(b'<script>alert("test")</script>', page.body)
@@ -191,16 +192,16 @@ class PageTests(CatalogTestCase):
 
     def test_scripts_styles_and_favicon_are_served_locally(self):
         parser = AssetParser()
-        parser.feed(app.home(self.request()).body.decode())
+        parser.feed(page_routes.home(self.request()).body.decode())
         self.assertTrue(any(urlsplit(url).path.endswith(".css") for url in parser.assets))
         self.assertTrue(any(urlsplit(url).path.endswith(".js") for url in parser.assets))
         for url in parser.assets:
             parsed = urlsplit(url)
             self.assertIn(parsed.hostname, (None, "localtube.test"))
             self.assertTrue(parsed.path.startswith("/static/"))
-            self.assertTrue((app.APP_DIR / parsed.path.lstrip("/")).is_file())
+            self.assertTrue((config.APP_DIR / parsed.path.lstrip("/")).is_file())
 
     def test_empty_search_and_missing_media_views_show_their_empty_states(self):
-        self.assertIn(b"No videos found", app.home(self.request(), q="absent-video").body)
+        self.assertIn(b"No videos found", page_routes.home(self.request(), q="absent-video").body)
         self.assertIn(b"No metadata-only videos found",
-                      app.missing_media_page(self.request(), q="absent-video").body)
+                      page_routes.missing_media_page(self.request(), q="absent-video").body)

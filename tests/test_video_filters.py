@@ -10,9 +10,13 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from fastapi import HTTPException
 from starlette.requests import Request
 
 import app
+from localtube import catalog, config, database, downloads, indexing, jobs
+from localtube.routes import api
+from localtube.routes import pages as page_routes
 from video_filters import VideoFilters
 
 
@@ -43,7 +47,7 @@ class VideoFilterTests(unittest.TestCase):
         self.root = Path(directory.name) / "media"
         self.db_path = Path(directory.name) / "catalog.sqlite3"
         for name, value in (("ROOT", self.root), ("DB_PATH", self.db_path), ("PAGE_SIZE", 1)):
-            setting = patch.object(app, name, value)
+            setting = patch.object(config, name, value)
             setting.start()
             self.addCleanup(setting.stop)
         self.infos = {}
@@ -70,7 +74,7 @@ class VideoFilterTests(unittest.TestCase):
 
     def reindex(self):
         with contextlib.redirect_stderr(io.StringIO()):
-            app.reindex(emit_output=False)
+            indexing.reindex(emit_output=False)
 
     def request(self, path="/", **query):
         return Request({"type": "http", "method": "GET", "scheme": "http", "path": path,
@@ -79,8 +83,8 @@ class VideoFilterTests(unittest.TestCase):
                         "app": app.app, "router": app.app.router})
 
     def matches(self, **query):
-        with contextlib.closing(app.connect_db()) as con:
-            rows, *_ = app.fetch_video_page(con, items="all", filters=VideoFilters.from_query(query))
+        with contextlib.closing(database.connect_db()) as con:
+            rows, *_ = catalog.fetch_video_page(con, items="all", filters=VideoFilters.from_query(query))
         return {row["youtube_id"][0] for row in rows}
 
     def update_metadata(self, name, **metadata):
@@ -158,15 +162,15 @@ class VideoFilterTests(unittest.TestCase):
         filters = VideoFilters.from_query({"duration_min": "20", "year_min": "2020",
                                            "resolution_min": "1080", "size_max": "2", "language": "en",
                                            "subtitles": "yes"})
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             args = {"q": "Lesson", "source_kind": "channels", "media": "missing", "filters": filters}
-            rows, total, *_ = app.fetch_video_page(con, **args)
+            rows, total, *_ = catalog.fetch_video_page(con, **args)
             self.assertEqual(total, 1)
-            self.assertEqual(app.count_matching_videos(con, **args), total)
-            self.assertEqual(app.select_matching_video_ids(con, **args), [rows[0]["id"]])
+            self.assertEqual(catalog.count_matching_videos(con, **args), total)
+            self.assertEqual(catalog.select_matching_video_ids(con, **args), [rows[0]["id"]])
 
     def test_unknown_values_are_excluded_from_active_range_and_subtitle_filters(self):
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             con.execute("UPDATE videos SET has_subtitles=NULL WHERE youtube_id=?", ("d" * 11,))
             con.commit()
         self.assertNotIn("d", self.matches(duration_min="0"))
@@ -188,30 +192,32 @@ class VideoFilterTests(unittest.TestCase):
 
     def test_invalid_query_is_rejected_before_rendering_or_starting_downloads(self):
         request = self.request(duration_min="20", duration_max="10")
-        for call in (lambda: app.home(request), lambda: app.missing_media_page(request),
-                     lambda: app.collection_view(request, "channels", "Demo"),
-                     lambda: app.download_missing_all(request)):
-            with self.subTest(call=call), patch.object(app, "start_download_job") as start:
-                with self.assertRaises(app.HTTPException) as raised:
+        for call in (lambda: page_routes.home(request), lambda: page_routes.missing_media_page(request),
+                     lambda: page_routes.collection_view(request, "channels", "Demo"),
+                     lambda: api.download_missing_all(request)):
+            with self.subTest(call=call), patch.object(jobs, "start_download_job") as start:
+                with self.assertRaises(HTTPException) as raised:
                     call()
                 self.assertEqual(raised.exception.status_code, 400)
                 start.assert_not_called()
 
     def test_browsing_pages_show_filtered_results_and_matching_bulk_counts(self):
         query = {"duration_min": "20", "language": "en", "subtitles": "yes"}
-        for path, render in (("/", app.home), ("/missing-media", app.missing_media_page),
-                             ("/c/channels/Demo", lambda r: app.collection_view(r, "channels", "Demo"))):
+        for path, render in (("/", page_routes.home), ("/missing-media", page_routes.missing_media_page),
+                             ("/c/channels/Demo", lambda r: page_routes.collection_view(r, "channels", "Demo"))):
             with self.subTest(path=path):
                 response = render(self.request(path, **query))
                 self.assertEqual(response.context["total"], 1)
                 self.assertEqual(response.context["videos"][0]["youtube_id"], "a" * 11)
                 self.assertEqual(response.context.get("missing_total", response.context["total"]), 1)
-                self.assertIn('data-filter-query="duration_min=20&amp;language=en&amp;subtitles=yes"', response.body.decode())
+                self.assertEqual(response.context["filter_query"], "duration_min=20&language=en&subtitles=yes")
+                if path != "/":
+                    self.assertIn('data-filter-query="duration_min=20&amp;language=en&amp;subtitles=yes"', response.body.decode())
 
     def test_forms_navigation_and_clear_link_preserve_the_right_state(self):
         query = {"q": "Lesson", "source": "channels", "sort": "title", "view": "list",
                  "duration_min": "0", "year_min": "2020", "page": "2"}
-        response = app.home(self.request(**query), q="Lesson", source="channels", sort="title", view="list", page=2)
+        response = page_routes.home(self.request(**query), q="Lesson", source="channels", sort="title", view="list", page=2)
         for form in FormParser(response.body.decode()).forms:
             if "data-video-filters" in form["attributes"]:
                 self.assertNotIn("page", form["inputs"])
@@ -229,30 +235,30 @@ class VideoFilterTests(unittest.TestCase):
 
     def test_bulk_retry_applies_all_advanced_filters(self):
         request = self.request("/api/download/missing/all", duration_min="20", language="en", subtitles="yes")
-        with patch.object(app, "start_download_job", return_value={"id": "job", "status": "queued", "total": 1}) as start:
-            response = app.download_missing_all(request, q="Lesson", collection_name="Demo")
+        with patch.object(jobs, "start_download_job", return_value={"id": "job", "status": "queued", "total": 1}) as start:
+            response = api.download_missing_all(request, q="Lesson", collection_name="Demo")
         self.assertEqual(response["total"], 1)
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             expected = con.execute("SELECT id FROM videos WHERE youtube_id=?", ("a" * 11,)).fetchone()[0]
         self.assertEqual(start.call_args.kwargs["video_ids"], [expected])
 
     def test_old_schema_is_migrated_without_changing_existing_rows_or_links(self):
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             before = [tuple(row) for row in con.execute("SELECT id, info_rel FROM videos ORDER BY id")]
             con.execute("ALTER TABLE videos DROP COLUMN language")
             con.execute("ALTER TABLE videos DROP COLUMN has_subtitles")
             con.commit()
-        app.init_db()
-        app.init_db()
-        with contextlib.closing(app.connect_db()) as con:
+        database.init_db()
+        database.init_db()
+        with contextlib.closing(database.connect_db()) as con:
             after = [tuple(row) for row in con.execute("SELECT id, info_rel FROM videos ORDER BY id")]
             self.assertEqual(before, after)
             self.assertTrue(all(row[0] is None for row in con.execute("SELECT has_subtitles FROM videos")))
-        response = app.home(self.request())
+        response = page_routes.home(self.request())
         self.assertTrue(response.context["filter_metadata_pending"])
         self.assertIn(b"Reindex your library", response.body)
         self.reindex()
-        self.assertFalse(app.home(self.request()).context["filter_metadata_pending"])
+        self.assertFalse(page_routes.home(self.request()).context["filter_metadata_pending"])
 
     def test_download_refresh_updates_subtitle_availability_and_language(self):
         info = self.infos["b"]
@@ -260,8 +266,8 @@ class VideoFilterTests(unittest.TestCase):
         media = info.with_name(info.name.removesuffix(".info.json") + ".mp4")
         media.write_bytes(b"downloaded media")
         media.with_suffix(".de.srt").write_text("subtitle")
-        with contextlib.closing(app.connect_db()) as con:
+        with contextlib.closing(database.connect_db()) as con:
             video = dict(con.execute("SELECT * FROM videos WHERE youtube_id=?", ("b" * 11,)).fetchone())
-            app.refresh_video_state(con, video, media)
+            downloads.refresh_video_state(con, video, media)
             con.commit()
         self.assertEqual(self.matches(language="de", subtitles="yes"), {"b"})

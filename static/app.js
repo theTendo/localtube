@@ -383,7 +383,16 @@ function renderReindexJob(panel, job) {
   }
 
   if (summaryNode) {
-    summaryNode.textContent = `${doneCollections}/${totalCollections} collections • ${visibleItems} visible items • ${mediaFiles} media files • ${infoFiles} info JSON`;
+    const parts = [
+      `${doneCollections}/${totalCollections} collections`, `${visibleItems} visible items`,
+      `${mediaFiles} media files`, `${infoFiles} info JSON`,
+    ];
+    for (const [field, label] of [
+      ["files_read", "metadata read"], ["files_reused", "metadata reused"], ["files_removed", "metadata removed"],
+    ]) {
+      if (job[field] !== undefined && job[field] !== null) parts.push(`${Number(job[field])} ${label}`);
+    }
+    summaryNode.textContent = parts.join(" • ");
   }
 
   if (currentNode) {
@@ -448,6 +457,19 @@ async function pollReindexJob(panel, jobId) {
   }
 }
 
+function buildReindexUrl(panel) {
+  const params = new URLSearchParams();
+  const collection = panel.querySelector("[data-reindex-collection]")?.value || "";
+  const separator = collection.indexOf("/");
+  if (separator > 0 && separator < collection.length - 1) {
+    params.set("source", collection.slice(0, separator));
+    params.set("collection_name", collection.slice(separator + 1));
+  }
+  if (panel.querySelector("[data-reindex-full]")?.checked) params.set("full", "true");
+  const query = params.toString();
+  return `/api/reindex/start${query ? `?${query}` : ""}`;
+}
+
 function initReindexPanel(panel) {
   const startButton = panel.querySelector("[data-reindex-start]");
   if (!startButton) return;
@@ -466,13 +488,13 @@ function initReindexPanel(panel) {
 
   startButton.addEventListener("click", async () => {
     const ok = window.confirm(
-      "Rebuild the catalog from your media folders? The current catalog stays available until the new index is ready."
+      "Refresh the selected collections from your media folders? The current catalog stays available until the new index is ready."
     );
     if (!ok) return;
 
     setButtonBusy(startButton, true, "Starting...");
     try {
-      const response = await fetch("/api/reindex/start", {
+      const response = await fetch(buildReindexUrl(panel), {
         method: "POST",
       });
       const payload = await parseJsonResponse(response);
